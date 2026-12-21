@@ -224,7 +224,7 @@ enum TrackFactory {
             itemTitle: detail.title,
             mediaKind: chosen.kind,
             remoteURLString: url.absoluteString,
-            coverURLString: detail.coverURL?.absoluteString,
+            coverURLString: detail.bestCoverURL?.absoluteString,
             subtitleURLString: subtitle?.remoteURL(identifier: detail.identifier)?.absoluteString,
             duration: chosen.length,
             size: chosen.size,

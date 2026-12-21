@@ -20,7 +20,7 @@ struct PlayerSurfaceView: View {
             if let track = player.currentTrack, !track.isVideo {
                 ZStack {
                     Color.black.opacity(0.35)
-                    CoverImage(url: track.coverURL, size: player.isExpanded ? 180 : 44)
+                    CoverImage(url: track.coverURL, fallbackURL: URL(string: "https://archive.org/services/img/\(track.identifier)"), size: player.isExpanded ? 180 : 44)
                         .shadow(radius: 12)
                 }
                 .allowsHitTesting(false)

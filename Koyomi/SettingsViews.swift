@@ -17,6 +17,7 @@ struct SettingsView: View {
                     Toggle("背景播放", isOn: $library.settings.backgroundPlayback)
                     Toggle("預設開啟字幕", isOn: $library.settings.subtitlesEnabledByDefault)
                     Toggle("續播上次位置", isOn: $library.settings.resumePlayback)
+                    Toggle("高清縮圖及封面", isOn: $library.settings.highQualityThumbnails)
                 }
                 Section("串流快取及預載") {
                     Picker("快取上限", selection: $library.settings.cacheLimitMB) {

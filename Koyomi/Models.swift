@@ -85,6 +85,7 @@ struct ArchiveFile: Identifiable, Codable, Hashable {
     var isAudio: Bool {
         ["mp3", "m4a", "aac", "flac", "ogg", "oga", "opus", "wav", "aif", "aiff", "wma", "mid", "midi"].contains(fileExtension)
     }
+    var isImage: Bool { ["jpg", "jpeg", "png", "webp"].contains(fileExtension) && !isPrivate }
     var isPlayable: Bool { (isVideo || isAudio) && !isPrivate }
     var kind: MediaKind { isAudio && !isVideo ? .audio : .video }
     var stem: String {
@@ -133,6 +134,24 @@ struct ArchiveItemDetail: Identifiable, Codable, Hashable {
     var isRestricted: Bool
     var id: String { identifier }
     var coverURL: URL? { URL(string: "https://archive.org/services/img/\(identifier)") }
+    var bestCoverURL: URL? { bestCoverFile?.remoteURL(identifier: identifier) ?? coverURL }
+    var bestCoverFile: ArchiveFile? {
+        let images = files.filter(\.isImage)
+        guard !images.isEmpty else { return nil }
+        func score(_ file: ArchiveFile) -> Int {
+            let name = file.name.lowercased()
+            var value = 0
+            if ["cover", "front", "folder", "poster", "album", "artwork"].contains(where: { name.contains($0) }) { value += 100 }
+            if file.isOriginal { value += 40 }
+            if name.contains("__ia_thumb") { value -= 80 }
+            if name.contains(".thumbs/") || (file.format ?? "").localizedCaseInsensitiveContains("thumbnail") { value -= 30 }
+            // 檔案大小可粗略反映解像度；封頂避免選中異常巨大的掃描圖。
+            value += min(35, Int((file.size ?? 0) / 100_000))
+            if (file.size ?? 0) > 8_000_000 { value -= 25 }
+            return value
+        }
+        return images.max { score($0) < score($1) }
+    }
     var playableFiles: [ArchiveFile] { files.filter(\.isPlayable) }
     var subtitleFiles: [ArchiveFile] { files.filter { $0.isSubtitle && !$0.isPrivate } }
     var summary: ArchiveItemSummary {
@@ -213,6 +232,20 @@ struct AppSettings: Codable, Equatable {
     var backgroundPlayback: Bool = true
     var subtitlesEnabledByDefault: Bool = true
     var resumePlayback: Bool = true
+    var highQualityThumbnails: Bool = true
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        streamingQuality = try container.decodeIfPresent(StreamingQuality.self, forKey: .streamingQuality) ?? .automatic
+        cacheLimitMB = try container.decodeIfPresent(Int.self, forKey: .cacheLimitMB) ?? 512
+        prefetchOnMobileData = try container.decodeIfPresent(Bool.self, forKey: .prefetchOnMobileData) ?? false
+        backgroundPlayback = try container.decodeIfPresent(Bool.self, forKey: .backgroundPlayback) ?? true
+        subtitlesEnabledByDefault = try container.decodeIfPresent(Bool.self, forKey: .subtitlesEnabledByDefault) ?? true
+        resumePlayback = try container.decodeIfPresent(Bool.self, forKey: .resumePlayback) ?? true
+        highQualityThumbnails = try container.decodeIfPresent(Bool.self, forKey: .highQualityThumbnails) ?? true
+    }
 }
 
 enum Formatters {

@@ -15,6 +15,7 @@ Koyomi 是為 iPhone 及 iPad 而設的 Internet Archive 影片與音樂 app。�
 - 輸出裝置：顯示目前 iPhone 喇叭、有線耳機、USB DAC、藍牙或 AirPlay 路線；AirPlay 使用系統選擇器
 - 上載：IA-S3 憑證存入 Keychain、憑證檢查、單一本機檔案上載、metadata／collection、公開警告、進度、取消及處理狀態
 - iPhone 底部導覽及迷你播放器；iPad 側欄及大畫面播放器
+- 高清封面：詳情、播放器及 Now Playing 優先使用項目內的 poster／cover／front／folder 原圖，清單按顯示尺寸約 3 倍像素載入及分尺寸快取；IA `services/img` 只有約 180×124，只作清單及後備圖
 - 設定內保留 MP4／MKV／WebM／FLAC／OGG 開發測試樣本
 
 ## 圖標

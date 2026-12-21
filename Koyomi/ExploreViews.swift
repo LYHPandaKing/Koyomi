@@ -1,33 +1,100 @@
+import ImageIO
 import SwiftUI
+import UIKit
 
 struct CoverImage: View {
     var url: URL?
+    var fallbackURL: URL?
     var size: CGFloat = 64
+    @EnvironmentObject private var library: LibraryStore
+    @State private var image: UIImage?
+    @State private var failed = false
+
+    private var targetPixels: Int {
+        let multiplier: CGFloat = library.settings.highQualityThumbnails ? 3 : 2
+        return min(1024, max(128, Int(size * multiplier)))
+    }
+
     var body: some View {
-        AsyncImage(url: url) { phase in
-            switch phase {
-            case .success(let image):
-                image.resizable().scaledToFill()
-            case .failure:
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else if failed {
                 placeholder
-            case .empty:
+            } else {
                 ZStack {
                     Color.secondary.opacity(0.12)
                     ProgressView().controlSize(.small)
                 }
-            @unknown default:
-                placeholder
             }
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .accessibilityHidden(true)
+        .task(id: "\(url?.absoluteString ?? "")|\(fallbackURL?.absoluteString ?? "")|\(targetPixels)") {
+            await load()
+        }
     }
+
     private var placeholder: some View {
         ZStack {
             Color.secondary.opacity(0.12)
             Image(systemName: "photo").foregroundStyle(.secondary)
         }
+    }
+
+    private func load() async {
+        failed = false
+        if let url, let loaded = await CoverImageLoader.shared.image(url: url, targetPixels: targetPixels) {
+            image = loaded
+            return
+        }
+        if let fallbackURL, fallbackURL != url,
+           let loaded = await CoverImageLoader.shared.image(url: fallbackURL, targetPixels: targetPixels) {
+            image = loaded
+            return
+        }
+        failed = true
+    }
+}
+
+actor CoverImageLoader {
+    static let shared = CoverImageLoader()
+    private var cache: [String: UIImage] = [:]
+    private var order: [String] = []
+
+    func image(url: URL, targetPixels: Int) async -> UIImage? {
+        let key = "\(url.absoluteString)|\(targetPixels)"
+        if let cached = cache[key] { return cached }
+        var request = URLRequest(url: url)
+        request.setValue("Koyomi/0.2 (iOS; Internet Archive client)", forHTTPHeaderField: "User-Agent")
+        request.cachePolicy = .returnCacheDataElseLoad
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
+              let image = Self.downsample(data: data, targetPixels: targetPixels) else { return nil }
+        cache[key] = image
+        order.append(key)
+        while order.count > 160 {
+            let old = order.removeFirst()
+            cache[old] = nil
+        }
+        return image
+    }
+
+    nonisolated static func downsample(data: Data, targetPixels: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return UIImage(data: data)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetPixels,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        return UIImage(cgImage: cgImage)
     }
 }
 
@@ -208,7 +275,7 @@ struct ItemDetailView: View {
     private func header(_ detail: ArchiveItemDetail) -> some View {
         Section {
             HStack(alignment: .top, spacing: 16) {
-                CoverImage(url: detail.coverURL, size: 112)
+                CoverImage(url: detail.bestCoverURL, fallbackURL: detail.coverURL, size: 112)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(detail.title).font(.title3.bold())
                     if let creator = detail.creator { Text(creator).foregroundStyle(.secondary) }

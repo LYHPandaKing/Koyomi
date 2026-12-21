@@ -586,7 +586,7 @@ final class PlayerController: ObservableObject {
         artworkTrackID = track.id
         Task {
             guard let (data, _) = try? await URLSession.shared.data(from: url),
-                  let image = UIImage(data: data) else { return }
+                  let image = CoverImageLoader.downsample(data: data, targetPixels: 1024) else { return }
             await MainActor.run {
                 guard artworkTrackID == track.id else { return }
                 artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
