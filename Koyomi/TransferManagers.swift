@@ -244,7 +244,7 @@ final class StreamCacheManager: NSObject, ObservableObject {
     private let fileManager = FileManager.default
     private lazy var session: URLSession = {
         let configuration = URLSessionConfiguration.default
-        configuration.httpMaximumConnectionsPerHost = 2
+        configuration.httpMaximumConnectionsPerHost = 4
         configuration.waitsForConnectivity = true
         return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     }()
@@ -322,6 +322,7 @@ final class StreamCacheManager: NSObject, ObservableObject {
 
     func clearCache() {
         cancelPrefetch()
+        StreamProxy.shared.clearSegments()
         for entry in entries.values {
             try? fileManager.removeItem(at: cacheFolder.appendingPathComponent(entry.fileName))
         }
@@ -344,6 +345,7 @@ final class StreamCacheManager: NSObject, ObservableObject {
         }
         saveIndex()
         refreshUsage()
+        StreamProxy.shared.enforceSegmentLimit(limitMB: settings.cacheLimitMB)
     }
 
     private func touch(_ key: String) {
@@ -368,7 +370,7 @@ final class StreamCacheManager: NSObject, ObservableObject {
     }
 
     private func refreshUsage() {
-        usageBytes = entries.values.reduce(0) { $0 + $1.size }
+        usageBytes = entries.values.reduce(0) { $0 + $1.size } + StreamProxy.shared.segmentUsageBytes
     }
 
     private func sanitizedFileName(for key: String) -> String {

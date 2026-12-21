@@ -57,7 +57,7 @@ struct RootView: View {
                     ExpandedPlayerView()
                         .frame(width: geometry.size.width, height: geometry.size.height)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
-                        .zIndex(2)
+                        .zIndex(geometry.size.width > geometry.size.height ? 4 : 2)
                 }
 
                 if player.currentTrack != nil {
@@ -120,8 +120,15 @@ struct RootView: View {
         }
     }
 
+    private var isLandscapeVideo: Bool {
+        player.isExpanded && (player.currentTrack?.isVideo ?? false)
+    }
+
     private func surfaceWidth(_ geometry: GeometryProxy) -> CGFloat {
         if player.isExpanded {
+            if geometry.size.width > geometry.size.height && isLandscapeVideo {
+                return geometry.size.width
+            }
             return min(geometry.size.width - 32, 900)
         }
         return 84
@@ -129,6 +136,9 @@ struct RootView: View {
 
     private func surfaceHeight(_ geometry: GeometryProxy) -> CGFloat {
         if player.isExpanded {
+            if geometry.size.width > geometry.size.height && isLandscapeVideo {
+                return geometry.size.height
+            }
             return min(surfaceWidth(geometry) * 9 / 16, geometry.size.height * 0.42)
         }
         return 48
@@ -136,6 +146,7 @@ struct RootView: View {
 
     private func surfaceX(_ geometry: GeometryProxy) -> CGFloat {
         if player.isExpanded {
+            if geometry.size.width > geometry.size.height && isLandscapeVideo { return 0 }
             return (geometry.size.width - surfaceWidth(geometry)) / 2
         }
         return 24
@@ -143,6 +154,7 @@ struct RootView: View {
 
     private func surfaceY(_ geometry: GeometryProxy) -> CGFloat {
         if player.isExpanded {
+            if geometry.size.width > geometry.size.height && isLandscapeVideo { return 0 }
             return geometry.safeAreaInsets.top + 64
         }
         let bottomPadding: CGFloat = horizontalSizeClass == .regular ? 24 : 72

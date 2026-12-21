@@ -11,9 +11,10 @@ final class KoyomiOptions: KSOptions {
         // KSPlayer 2.3.4 的 interlace detector 已知有整數溢出問題，必須保持關閉。
         autoDeInterlace = false
         videoFilters.removeAll { $0 == "idet" || $0.hasPrefix("idet=") }
-        // 較低的起播門檻減少 LTE 首次等待；向前緩衝仍保留，避免播數秒便停頓。
-        preferredForwardBufferDuration = track.isVideo ? 4 : 3
-        maxBufferDuration = track.isVideo ? 60 : 45
+        // 向前緩衝目標加大：舊設定影片只有 4 秒，緩衝到約 12 秒便停、
+        // 播完即再等。代理平行分段供應下，深度緩衝不會拖慢起播太多。
+        preferredForwardBufferDuration = track.isVideo ? 30 : 15
+        maxBufferDuration = track.isVideo ? 240 : 180
         isAccurateSeek = false
         isSeekedAutoPlay = true
         autoSelectEmbedSubtitle = true
@@ -72,6 +73,10 @@ final class PlayerController: ObservableObject {
     private var hasAppliedResume = false
     private var wasPlayingBeforeInterruption = false
     private var subtitleInfo: (any SubtitleInfo)?
+    /// 用戶播放意圖：緩衝中仍屬播放中，系統選擇器不應顯示「未在播放」。
+    private var intentPlaying = false
+    private var usingProxy = false
+    private var audioSessionConfiguredForVideo: Bool?
     private var installedSubtitleURL: URL?
 
     var currentTrack: PlayableTrack? {
@@ -82,9 +87,17 @@ final class PlayerController: ObservableObject {
     var bufferedAhead: TimeInterval { max(0, playableTime - currentTime) }
     var bufferStatusText: String {
         if errorText != nil { return "播放錯誤" }
-        if isBuffering { return "正在緩衝，已緩衝至 \(Formatters.duration(playableTime))" }
         if currentTrack == nil { return "未播放" }
-        return "已緩衝至 \(Formatters.duration(playableTime))，前方約 \(Int(bufferedAhead.rounded())) 秒"
+        if playableTime > 0 {
+            return isBuffering
+                ? "正在緩衝，已緩衝至 \(Formatters.duration(playableTime))"
+                : "已緩衝至 \(Formatters.duration(playableTime))，前方約 \(Int(bufferedAhead.rounded())) 秒"
+        }
+        return isBuffering ? "正在緩衝" : stateText
+    }
+    var displayDuration: TimeInterval {
+        if duration > 0 { return duration }
+        return currentTrack?.duration ?? 0
     }
 
     func configure(library: LibraryStore, downloads: DownloadManager, cache: StreamCacheManager) {
@@ -92,7 +105,6 @@ final class PlayerController: ObservableObject {
         self.downloads = downloads
         self.cache = cache
         subtitlesEnabled = library.settings.subtitlesEnabledByDefault
-        configureAudioSession()
         registerRemoteCommands()
         observeAudioSession()
         updateOutputRoute()
@@ -126,13 +138,24 @@ final class PlayerController: ObservableObject {
 
     func playCurrent() {
         guard currentTrack != nil else { return }
+        intentPlaying = true
         configureAudioSession()
         coordinator.playerLayer?.play()
         isPlaying = true
         updateNowPlaying()
     }
 
+    /// 真失敗時的重試：保留位置重新載入目前檔案。
+    func retryPlayback() {
+        guard let track = currentTrack else { return }
+        let position = currentTime
+        errorText = nil
+        loadCurrent(autoPlay: true, resumeOverride: position)
+        _ = track
+    }
+
     func pause() {
+        intentPlaying = false
         coordinator.playerLayer?.pause()
         isPlaying = false
         saveProgress(force: true)
@@ -147,6 +170,7 @@ final class PlayerController: ObservableObject {
         sourceURL = nil
         options = nil
         isPlaying = false
+        intentPlaying = false
         isExpanded = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
@@ -171,6 +195,7 @@ final class PlayerController: ObservableObject {
             currentIndex = 0
         } else {
             isPlaying = false
+            intentPlaying = false
             stateText = "播放完畢"
             updateNowPlaying()
             return
@@ -190,9 +215,14 @@ final class PlayerController: ObservableObject {
     }
 
     func seek(to time: TimeInterval) {
-        let target = min(max(0, time), duration > 0 ? duration : time)
+        let known = displayDuration
+        let target = min(max(0, time), known > 0 ? known : time)
         isBuffering = true
         stateText = "正在跳轉"
+        // 取消舊位置暖段，平行預載目標位置分段，seek 不再長時間等。
+        if let track = currentTrack {
+            StreamProxy.shared.prioritize(track: track, position: target)
+        }
         coordinator.seek(time: target)
         currentTime = target
         updateNowPlaying()
@@ -277,15 +307,19 @@ final class PlayerController: ObservableObject {
             schedulePrefetch()
         }
         if state == .error {
-            errorText = "播放失敗。請檢查網絡，或改用較小衍生版再試。"
+            intentPlaying = false
+            errorText = "播放失敗。請檢查網絡後重試，或改用較小衍生版。"
         }
         updateNowPlaying()
     }
 
     func handleFinish(error: Error?) {
         if let error {
-            errorText = error.localizedDescription
+            // 不把系統原始錯誤碼顯示給用戶。
+            _ = error
+            errorText = "播放中斷。請檢查網絡後重試。"
             isPlaying = false
+            intentPlaying = false
             isBuffering = false
             updateNowPlaying()
             return
@@ -296,7 +330,7 @@ final class PlayerController: ObservableObject {
         next(manual: false)
     }
 
-    private func loadCurrent(autoPlay: Bool) {
+    private func loadCurrent(autoPlay: Bool, resumeOverride: TimeInterval? = nil) {
         guard let track = currentTrack else { return }
         saveProgress(force: false)
         errorText = nil
@@ -310,17 +344,31 @@ final class PlayerController: ObservableObject {
         subtitleInfo = nil
         installedSubtitleURL = nil
         coordinator.subtitleModel.selectedSubtitleInfo = nil
-        pendingResumePosition = library?.resumePosition(for: track) ?? 0
+        pendingResumePosition = resumeOverride ?? library?.resumePosition(for: track) ?? 0
         hasAppliedResume = pendingResumePosition <= 0
         configureEngine(for: track)
-        sourceURL = downloads?.localURL(for: track) ?? cache?.completeLocalURL(for: track) ?? track.remoteURL
+        if let local = downloads?.localURL(for: track) ?? cache?.completeLocalURL(for: track) {
+            sourceURL = local
+            usingProxy = false
+        } else if isAirPlayRoute {
+            // AirPlay 時 Apple TV 要直接攞串流，不能用 127.0.0.1 代理地址。
+            sourceURL = track.remoteURL
+            usingProxy = false
+        } else if let proxy = StreamProxy.shared.proxyURL(for: track) {
+            sourceURL = proxy
+            usingProxy = true
+            StreamProxy.shared.prioritize(track: track, position: pendingResumePosition)
+        } else {
+            sourceURL = track.remoteURL
+            usingProxy = false
+        }
         options = KoyomiOptions(track: track, resumePosition: pendingResumePosition)
         subtitlesEnabled = library?.settings.subtitlesEnabledByDefault ?? true
         updateNowPlaying()
         loadArtwork(for: track)
         schedulePrefetch()
         if autoPlay {
-            // KSVideoPlayer 建立或切換 URL 後自動播放；此處亦確保音訊工作階段已啟用。
+            intentPlaying = true
             configureAudioSession()
             isPlaying = true
         }
@@ -425,14 +473,32 @@ final class PlayerController: ObservableObject {
         coordinator.subtitleModel.selectedSubtitleInfo = subtitleInfo
     }
 
+    /// 音訊工作階段：只在真正播放時啟用，類別不變時不重複設定。
+    /// 舊做法在 app 啟動及每次播放都以 longFormAudio policy 加選項重設，
+    /// 與 KSPlayer 自己的設定衝突，彈出 OSStatus -50 紅字但其實播到。
+    /// 現在失敗時退回最簡單類別重試，永不把原始錯誤顯示給用戶。
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [.allowAirPlay, .allowBluetoothA2DP])
-            try session.setActive(true)
-        } catch {
-            errorText = "無法啟用音訊工作階段：\(error.localizedDescription)"
+        let isVideo = currentTrack?.isVideo ?? false
+        if audioSessionConfiguredForVideo != isVideo {
+            let mode: AVAudioSession.Mode = isVideo ? .moviePlayback : .default
+            do {
+                try session.setCategory(.playback, mode: mode, options: [.allowAirPlay, .allowBluetoothA2DP])
+                audioSessionConfiguredForVideo = isVideo
+            } catch {
+                do {
+                    try session.setCategory(.playback, mode: .default)
+                    audioSessionConfiguredForVideo = isVideo
+                } catch {
+                    // 保持現有類別繼續播放，不打擾用戶。
+                }
+            }
         }
+        try? session.setActive(true)
+    }
+
+    private var isAirPlayRoute: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
     }
 
     private func observeAudioSession() {
@@ -443,6 +509,11 @@ final class PlayerController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.updateOutputRoute()
+                if self.isAirPlayRoute, self.usingProxy, self.currentTrack != nil {
+                    // 切到 AirPlay：換直連地址並保留位置，Apple TV 先攞到串流。
+                    self.usingProxy = false
+                    self.loadCurrent(autoPlay: self.intentPlaying, resumeOverride: self.currentTime)
+                }
                 if let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                    AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable,
                    self.outputSymbol == "iphone" {
@@ -570,15 +641,15 @@ final class PlayerController: ObservableObject {
             MPMediaItemPropertyAlbumTitle: track.itemTitle,
             MPMediaItemPropertyMediaType: track.isVideo ? MPNowPlayingInfoMediaType.video.rawValue : MPNowPlayingInfoMediaType.audio.rawValue,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0,
+            MPNowPlayingInfoPropertyPlaybackRate: intentPlaying ? Double(playbackRate) : 0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: Double(playbackRate),
             MPNowPlayingInfoPropertyPlaybackQueueIndex: max(0, currentIndex),
             MPNowPlayingInfoPropertyPlaybackQueueCount: queue.count
         ]
-        if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
+        if displayDuration > 0 { info[MPMediaItemPropertyPlaybackDuration] = displayDuration }
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
+        MPNowPlayingInfoCenter.default().playbackState = intentPlaying ? .playing : .paused
     }
 
     private func loadArtwork(for track: PlayableTrack) {
@@ -616,7 +687,7 @@ final class PlayerController: ObservableObject {
             outputDescription = output.portName.isEmpty ? "藍牙裝置" : output.portName
             outputSymbol = "bluetooth"
         case .airPlay:
-            outputDescription = output.portName.isEmpty ? "AirPlay" : "AirPlay · \(output.portName)"
+            outputDescription = output.portName.isEmpty ? "AirPlay 裝置" : output.portName
             outputSymbol = "airplayaudio"
         case .HDMI:
             outputDescription = output.portName.isEmpty ? "HDMI" : output.portName

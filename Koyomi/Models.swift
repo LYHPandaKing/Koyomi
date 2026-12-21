@@ -108,16 +108,31 @@ struct ArchiveFile: Identifiable, Codable, Hashable {
         if isOriginal { return "原檔" }
         return source ?? "檔案"
     }
-    func remoteURL(identifier: String) -> URL? {
+    /// metadata 回傳 server/dir 時直連實際下載伺服器，免 archive.org/download 跳轉
+    /// （實測直連攞 8 MiB 約快一倍）；沒有伺服器資料時退回 download 連結。
+    func remoteURL(identifier: String, server: String? = nil, dir: String? = nil) -> URL? {
         var components = URLComponents()
         components.scheme = "https"
-        components.host = "archive.org"
-        let encodedIdentifier = identifier.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? identifier
         let encodedName = name.split(separator: "/").map { part in
             String(part).addingPercentEncoding(withAllowedCharacters: CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "#?"))) ?? String(part)
         }.joined(separator: "/")
-        components.percentEncodedPath = "/download/\(encodedIdentifier)/\(encodedName)"
+        if let server, let dir, !server.isEmpty, !dir.isEmpty {
+            components.host = server
+            let cleanDir = dir.hasPrefix("/") ? String(dir.dropFirst()) : dir
+            let encodedDir = cleanDir.split(separator: "/").map { part in
+                String(part).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(part)
+            }.joined(separator: "/")
+            components.percentEncodedPath = "/\(encodedDir)/\(encodedName)"
+        } else {
+            components.host = "archive.org"
+            let encodedIdentifier = identifier.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? identifier
+            components.percentEncodedPath = "/download/\(encodedIdentifier)/\(encodedName)"
+        }
         return components.url
+    }
+    var folderPath: [String] {
+        let parts = name.split(separator: "/").map(String.init)
+        return parts.count > 1 ? Array(parts.dropLast()) : []
     }
 }
 
@@ -132,9 +147,11 @@ struct ArchiveItemDetail: Identifiable, Codable, Hashable {
     var collections: [String]
     var files: [ArchiveFile]
     var isRestricted: Bool
+    var server: String? = nil
+    var dir: String? = nil
     var id: String { identifier }
     var coverURL: URL? { URL(string: "https://archive.org/services/img/\(identifier)") }
-    var bestCoverURL: URL? { bestCoverFile?.remoteURL(identifier: identifier) ?? coverURL }
+    var bestCoverURL: URL? { bestCoverFile?.remoteURL(identifier: identifier, server: server, dir: dir) ?? coverURL }
     var bestCoverFile: ArchiveFile? {
         let images = files.filter(\.isImage)
         guard !images.isEmpty else { return nil }
@@ -154,6 +171,19 @@ struct ArchiveItemDetail: Identifiable, Codable, Hashable {
     }
     var playableFiles: [ArchiveFile] { files.filter(\.isPlayable) }
     var subtitleFiles: [ArchiveFile] { files.filter { $0.isSubtitle && !$0.isPrivate } }
+    var mediaTypeLabel: String? {
+        switch mediaType {
+        case "movies": return "影片"
+        case "audio": return "音樂"
+        case "texts": return "文字"
+        case "image": return "圖片"
+        case "collection": return "集合"
+        case "data": return "資料"
+        case "software": return "軟件"
+        default: return nil
+        }
+    }
+    func fileURL(_ file: ArchiveFile) -> URL? { file.remoteURL(identifier: identifier, server: server, dir: dir) }
     var summary: ArchiveItemSummary {
         ArchiveItemSummary(identifier: identifier, title: title, creator: creator, date: date, mediaType: mediaType, downloads: nil, description: description, collections: collections)
     }

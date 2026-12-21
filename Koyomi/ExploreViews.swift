@@ -19,13 +19,9 @@ struct CoverImage: View {
         Group {
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
-            } else if failed {
-                placeholder
             } else {
-                ZStack {
-                    Color.secondary.opacity(0.12)
-                    ProgressView().controlSize(.small)
-                }
+                // 即時顯示佔位，不無限轉圈；圖片到先換上。
+                placeholder
             }
         }
         .frame(width: size, height: size)
@@ -45,16 +41,16 @@ struct CoverImage: View {
 
     private func load() async {
         failed = false
+        // 細圖先顯示，高清封面到再升級，避免長時間空白。
+        if let fallbackURL, fallbackURL != url,
+           let small = await CoverImageLoader.shared.image(url: fallbackURL, targetPixels: min(targetPixels, 256)) {
+            image = small
+        }
         if let url, let loaded = await CoverImageLoader.shared.image(url: url, targetPixels: targetPixels) {
             image = loaded
             return
         }
-        if let fallbackURL, fallbackURL != url,
-           let loaded = await CoverImageLoader.shared.image(url: fallbackURL, targetPixels: targetPixels) {
-            image = loaded
-            return
-        }
-        failed = true
+        if image == nil { failed = true }
     }
 }
 
@@ -62,23 +58,60 @@ actor CoverImageLoader {
     static let shared = CoverImageLoader()
     private var cache: [String: UIImage] = [:]
     private var order: [String] = []
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+
+    private var diskFolder: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let folder = base.appendingPathComponent("KoyomiCovers", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    private func diskURL(key: String) -> URL {
+        var hash: UInt64 = 1469598103934665603
+        for byte in key.utf8 { hash ^= UInt64(byte); hash = hash &* 1099511628211 }
+        return diskFolder.appendingPathComponent(String(hash, radix: 16))
+    }
 
     func image(url: URL, targetPixels: Int) async -> UIImage? {
         let key = "\(url.absoluteString)|\(targetPixels)"
         if let cached = cache[key] { return cached }
+        if let task = inFlight[key] { return await task.value }
+        let task = Task<UIImage?, Never> { [self] in
+            await fetch(url: url, targetPixels: targetPixels, key: key)
+        }
+        inFlight[key] = task
+        let result = await task.value
+        inFlight[key] = nil
+        return result
+    }
+
+    private func fetch(url: URL, targetPixels: Int, key: String) async -> UIImage? {
+        let fileURL = diskURL(key: key)
+        if let data = try? Data(contentsOf: fileURL),
+           let image = Self.downsample(data: data, targetPixels: targetPixels) {
+            store(image, key: key)
+            return image
+        }
         var request = URLRequest(url: url)
         request.setValue("Koyomi/0.2 (iOS; Internet Archive client)", forHTTPHeaderField: "User-Agent")
         request.cachePolicy = .returnCacheDataElseLoad
+        request.timeoutInterval = 20
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
               let image = Self.downsample(data: data, targetPixels: targetPixels) else { return nil }
+        try? data.write(to: fileURL, options: [.atomic])
+        store(image, key: key)
+        return image
+    }
+
+    private func store(_ image: UIImage, key: String) {
+        if cache[key] == nil { order.append(key) }
         cache[key] = image
-        order.append(key)
         while order.count > 160 {
             let old = order.removeFirst()
             cache[old] = nil
         }
-        return image
     }
 
     nonisolated static func downsample(data: Data, targetPixels: Int) -> UIImage? {
@@ -135,7 +168,7 @@ struct ExploreView: View {
                     Picker("排序", selection: $sort) {
                         ForEach(ArchiveSort.allCases) { Text($0.rawValue).tag($0) }
                     }
-                    if hasSearched {
+                    if hasSearched && !isLoading {
                         Text("共 \(total) 個項目，已載入 \(items.count) 個")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -176,6 +209,20 @@ struct ExploreView: View {
                     }
                 }
                 Section(query.trimmingCharacters(in: .whitespaces).isEmpty ? "熱門探索" : "搜尋結果") {
+                    if isLoading && items.isEmpty {
+                        ForEach(0..<6, id: \.self) { _ in
+                            HStack(spacing: 12) {
+                                RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.12))
+                                    .frame(width: 64, height: 64)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.12)).frame(height: 14)
+                                    RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.08)).frame(width: 140, height: 11)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                            .redacted(reason: .placeholder)
+                        }
+                    }
                     ForEach(items) { item in
                         NavigationLink(value: ExploreRoute.item(item, nil)) {
                             itemRow(item)
@@ -302,6 +349,17 @@ struct ExploreView: View {
     private func scheduleSearch(immediate: Bool = false) {
         searchTask?.cancel()
         generation += 1
+        // 新查詢即時進入載入狀態，不再顯示舊總數／舊結果冒充。
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            items = []
+            total = 0
+            hasMore = false
+            errorText = nil
+            isLoading = true
+            hasSearched = true
+        }
         let scheduledGeneration = generation
         searchTask = Task {
             if !immediate {
@@ -449,9 +507,16 @@ struct ArchiveListView: View {
                 Picker("排序", selection: $sort) {
                     ForEach(ArchiveSort.allCases) { Text($0.rawValue).tag($0) }
                 }
-                Text("共 \(total) 個項目，已載入 \(items.count) 個")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if isLoading {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在載入").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("共 \(total) 個項目，已載入 \(items.count) 個")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             if let errorText {
                 Section {
@@ -518,6 +583,15 @@ struct ArchiveListView: View {
     private func schedule(immediate: Bool) {
         searchTask?.cancel()
         generation += 1
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            items = []
+            total = 0
+            hasMore = false
+            errorText = nil
+            isLoading = true
+        }
         let scheduled = generation
         searchTask = Task {
             await load(reset: true, expectedGeneration: scheduled)
@@ -584,6 +658,9 @@ struct ItemDetailView: View {
     @State private var errorText: String?
     @State private var playlistTrack: PlayableTrack?
     @State private var showAllFiles = false
+    @State private var folderPath: [String] = []
+    @State private var didInitFolder = false
+    @State private var expandedGroups: Set<String> = []
 
     init(summary: ArchiveItemSummary, highlightFileName: String? = nil, preloadedDetail: ArchiveItemDetail? = nil) {
         self.summary = summary
@@ -600,15 +677,16 @@ struct ItemDetailView: View {
     var body: some View {
         ScrollViewReader { proxy in
         List {
+            // 先用搜尋已有資料即時呈現，檔案清單背景補上，不等 metadata 先出畫面。
+            header
             if let detail {
-                header(detail)
                 if highlightFileName != nil,
                    let highlighted = detail.files.first(where: { isHighlighted($0) }) {
                     Section("連結指定檔案") {
                         Text(highlighted.displayName).font(.subheadline)
-                        if let track = TrackFactory.track(detail: detail, file: highlighted, quality: library.settings.streamingQuality) {
+                        if TrackFactory.track(detail: detail, file: highlighted, quality: library.settings.streamingQuality) != nil {
                             Button {
-                                player.play(track: track)
+                                playSeries(detail: detail, file: highlighted)
                             } label: {
                                 Label("播放此檔案", systemImage: "play.fill")
                             }
@@ -627,25 +705,39 @@ struct ItemDetailView: View {
                 metadata(detail)
                 files(detail)
             } else if isLoading {
-                HStack { Spacer(); ProgressView("正在載入詳情"); Spacer() }
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("正在載入檔案清單").foregroundStyle(.secondary)
+                    }
+                }
             } else if let errorText {
-                ContentUnavailableView("無法載入", systemImage: "exclamationmark.triangle", description: Text(errorText))
-                Button("重新載入") { Task { await load() } }
+                Section {
+                    Label(errorText, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    Button("重新載入") { Task { await load() } }
+                }
             }
         }
+        .transaction { transaction in transaction.animation = nil }
         .navigationTitle(summary.title)
         .navigationBarTitleDisplayMode(.inline)
-        .task { if detail == nil { await load() } }
+        .task { if detail == nil { await load() } else { initFolderIfNeeded() } }
         .refreshable { await load() }
         .sheet(item: $playlistTrack) { track in
             PlaylistPickerView(track: track)
         }
         .onChange(of: detail?.identifier) { _, _ in
+            initFolderIfNeeded()
             scrollToHighlighted(proxy)
         }
-        .task(id: detail?.identifier) {
-            scrollToHighlighted(proxy)
         }
+    }
+
+    private func initFolderIfNeeded() {
+        guard !didInitFolder, let detail else { return }
+        didInitFolder = true
+        if let highlighted = detail.files.first(where: { isHighlighted($0) }) {
+            folderPath = highlighted.folderPath
         }
     }
 
@@ -658,17 +750,23 @@ struct ItemDetailView: View {
         }
     }
 
-    private func header(_ detail: ArchiveItemDetail) -> some View {
+    private var header: some View {
         Section {
             HStack(alignment: .top, spacing: 16) {
-                CoverImage(url: detail.bestCoverURL, fallbackURL: detail.coverURL, size: 112)
+                CoverImage(url: detail?.bestCoverURL ?? summary.coverURL,
+                           fallbackURL: summary.coverURL, size: 112)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(detail.title).font(.title3.bold())
-                    if let creator = detail.creator { Text(creator).foregroundStyle(.secondary) }
-                    Text([detail.date, detail.language, detail.mediaType].compactMap { $0 }.joined(separator: " · "))
+                    Text(detail?.title ?? summary.title).font(.title3.bold())
+                    if let creator = detail?.creator ?? summary.creator {
+                        Text(creator).foregroundStyle(.secondary)
+                    }
+                    Text([detail?.date ?? summary.date,
+                          detail?.language,
+                          detail?.mediaTypeLabel ?? (summary.mediaType == "audio" ? "音樂" : "影片")]
+                        .compactMap { $0 }.joined(separator: " · "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    if detail.isRestricted {
+                    if detail?.isRestricted == true {
                         Label("受限制項目", systemImage: "lock.fill")
                             .font(.caption.bold())
                             .foregroundStyle(.orange)
@@ -729,25 +827,110 @@ struct ItemDetailView: View {
         }
     }
 
+    // MARK: - Folder 瀏覽
+
+    private struct FolderEntry: Identifiable {
+        var name: String
+        var files: [ArchiveFile]
+        var id: String { name }
+        var playableCount: Int { files.filter(\.isPlayable).count }
+        var totalSize: Int64 { files.reduce(0) { $0 + ($1.size ?? 0) } }
+    }
+
+    /// 目前層的 folder 與直接檔案。檔案結構以檔名路徑為準，逐層入，不一次列晒。
+    private func levelContents(_ detail: ArchiveItemDetail) -> (folders: [FolderEntry], files: [ArchiveFile]) {
+        var folderMap: [String: [ArchiveFile]] = [:]
+        var direct: [ArchiveFile] = []
+        for file in detail.files {
+            let path = file.folderPath
+            guard path.count >= folderPath.count,
+                  Array(path.prefix(folderPath.count)) == folderPath else { continue }
+            if path.count == folderPath.count {
+                direct.append(file)
+            } else {
+                folderMap[path[folderPath.count], default: []].append(file)
+            }
+        }
+        let folders = folderMap.keys
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .map { FolderEntry(name: $0, files: folderMap[$0] ?? []) }
+        return (folders, direct)
+    }
+
+    @ViewBuilder
     private func files(_ detail: ArchiveItemDetail) -> some View {
-        let playable = detail.playableFiles
-        let others = detail.files.filter { !$0.isPlayable }
-        return Group {
-            Section("可播放檔案") {
-                if playable.isEmpty {
-                    Text("沒有可公開播放的檔案。").foregroundStyle(.secondary)
+        let level = levelContents(detail)
+        if !folderPath.isEmpty {
+            Section {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button("全部檔案") { folderPath = [] }
+                        ForEach(Array(folderPath.enumerated()), id: \.offset) { index, component in
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                            Button(component) {
+                                folderPath = Array(folderPath.prefix(index + 1))
+                            }
+                            .fontWeight(index == folderPath.count - 1 ? .bold : .regular)
+                        }
+                    }
+                    .font(.subheadline)
                 }
+                Button {
+                    folderPath.removeLast()
+                } label: {
+                    Label("返回上一層", systemImage: "chevron.left")
+                }
+            }
+        }
+        if !level.folders.isEmpty {
+            Section(folderPath.isEmpty ? "資料夾" : "子資料夾") {
+                ForEach(level.folders) { folder in
+                    Button {
+                        folderPath.append(folder.name)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "folder.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 28)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(folder.name).font(.subheadline.bold()).foregroundStyle(.primary)
+                                Text("\(folder.playableCount) 個可播放檔案 · \(Formatters.bytes(folder.totalSize))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+        let playable = level.files.filter(\.isPlayable)
+        let subtitles = level.files.filter { $0.isSubtitle && !$0.isPrivate }
+        let others = level.files.filter { !$0.isPlayable && !$0.isSubtitle }
+        if folderPath.isEmpty && level.folders.isEmpty && playable.count > 40 {
+            groupedFiles(detail: detail, playable: playable)
+        } else if !playable.isEmpty {
+            Section("可播放檔案") {
                 ForEach(playable) { file in
                     fileRow(detail: detail, file: file)
                 }
             }
-            if !detail.subtitleFiles.isEmpty {
-                Section("字幕檔案") {
-                    ForEach(detail.subtitleFiles) { file in
-                        fileRow(detail: detail, file: file)
-                    }
+        } else if level.folders.isEmpty && detail.playableFiles.isEmpty {
+            Section("可播放檔案") {
+                Text("沒有可公開播放的檔案。").foregroundStyle(.secondary)
+            }
+        }
+        if !subtitles.isEmpty {
+            Section("字幕檔案") {
+                ForEach(subtitles) { file in
+                    fileRow(detail: detail, file: file)
                 }
             }
+        }
+        if !others.isEmpty {
             Section {
                 DisclosureGroup("其他檔案（\(others.count)）", isExpanded: $showAllFiles) {
                     ForEach(others) { file in
@@ -756,6 +939,64 @@ struct ItemDetailView: View {
                 }
             }
         }
+    }
+
+    /// 無 folder 但檔案眾多時按系列分組摺疊，展開先渲染該組。
+    @ViewBuilder
+    private func groupedFiles(detail: ArchiveItemDetail, playable: [ArchiveFile]) -> some View {
+        let groups = Dictionary(grouping: playable) { TrackFactory.seriesPrefix($0.displayName) }
+        let keys = groups.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        if keys.count > 1 {
+            Section("可播放檔案") {
+                ForEach(keys, id: \.self) { key in
+                    let groupFiles = (groups[key] ?? []).sorted {
+                        $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                    }
+                    DisclosureGroup(isExpanded: Binding(
+                        get: { expandedGroups.contains(key) },
+                        set: { expanded in
+                            if expanded { expandedGroups.insert(key) } else { expandedGroups.remove(key) }
+                        }
+                    )) {
+                        ForEach(groupFiles) { file in
+                            fileRow(detail: detail, file: file)
+                        }
+                    } label: {
+                        HStack {
+                            Image(systemName: "folder").foregroundStyle(Color.accentColor)
+                            Text(key.isEmpty ? "其他" : key).font(.subheadline.bold())
+                            Spacer()
+                            Text("\(groupFiles.count) 個檔案").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        } else {
+            // 分不到系列就分段摺疊，每段 30 個，避免一次渲染全部。
+            Section("可播放檔案") {
+                ForEach(Array(stride(from: 0, to: playable.count, by: 30)), id: \.self) { start in
+                    let chunk = Array(playable[start..<min(start + 30, playable.count)])
+                    let key = "chunk-\(start)"
+                    DisclosureGroup(isExpanded: Binding(
+                        get: { expandedGroups.contains(key) || start == 0 },
+                        set: { expanded in
+                            if expanded { expandedGroups.insert(key) } else { expandedGroups.remove(key) }
+                        }
+                    )) {
+                        ForEach(chunk) { file in
+                            fileRow(detail: detail, file: file)
+                        }
+                    } label: {
+                        Text("第 \(start + 1)–\(start + chunk.count) 個檔案").font(.subheadline.bold())
+                    }
+                }
+            }
+        }
+    }
+
+    private func playSeries(detail: ArchiveItemDetail, file: ArchiveFile) {
+        let series = TrackFactory.seriesTracks(detail: detail, file: file, quality: library.settings.streamingQuality)
+        player.play(tracks: series.tracks, startIndex: series.startIndex)
     }
 
     private func fileRow(detail: ArchiveItemDetail, file: ArchiveFile) -> some View {
@@ -776,7 +1017,7 @@ struct ItemDetailView: View {
             Spacer()
             if let track {
                 Button {
-                    player.play(track: track)
+                    playSeries(detail: detail, file: file)
                 } label: {
                     Image(systemName: "play.circle.fill").font(.title2)
                 }
@@ -809,9 +1050,10 @@ struct ItemDetailView: View {
         errorText = nil
         do {
             detail = try await ArchiveAPI.shared.itemDetail(identifier: summary.identifier)
+            initFolderIfNeeded()
         } catch {
             if !ExploreView.isCancellation(error) {
-                errorText = "載入失敗：\(error.localizedDescription)"
+                errorText = "檔案清單載入失敗，請檢查網絡後重試。"
             }
         }
         isLoading = false

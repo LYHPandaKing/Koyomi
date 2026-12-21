@@ -117,60 +117,135 @@ struct ExpandedPlayerView: View {
     @State private var showQueue = false
 
     var body: some View {
-        if let track = player.currentTrack, player.isExpanded {
-            VStack(spacing: 14) {
-                HStack {
-                    Button { player.isExpanded = false } label: {
-                        Image(systemName: "chevron.down.circle.fill").font(.title2)
-                    }
-                    .accessibilityLabel("收起播放器")
-                    Spacer()
-                    VStack(spacing: 2) {
-                        Text(track.itemTitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        Text("\(player.engineName) · \(track.format ?? "")\(track.isDerivative ? " · 衍生版" : " · 原檔")")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button {
-                        library.toggleFavorite(track: track)
-                    } label: {
-                        Image(systemName: library.isFavorite(trackID: track.id) ? "heart.fill" : "heart")
-                    }
-                    .accessibilityLabel("收藏目前檔案")
+        GeometryReader { geometry in
+            if let track = player.currentTrack, player.isExpanded {
+                let isLandscape = geometry.size.width > geometry.size.height
+                if isLandscape && track.isVideo {
+                    landscapeLayout(track)
+                } else {
+                    portraitLayout(track)
                 }
-
-                Color.clear
-                    .frame(maxWidth: 900)
-                    .aspectRatio(16 / 9, contentMode: .fit)
-
-                VStack(spacing: 4) {
-                    Text(track.title).font(.title3.bold()).multilineTextAlignment(.center).lineLimit(2)
-                    Text(track.creator ?? track.itemTitle).foregroundStyle(.secondary).lineLimit(1)
-                    Text(player.bufferStatusText).font(.caption).foregroundStyle(.secondary)
-                    if let error = player.errorText {
-                        Text(error).font(.caption).foregroundStyle(.red).multilineTextAlignment(.center)
-                    }
-                }
-
-                seekBar
-                mainControls
-                secondaryControls
             }
-            .padding()
-            .frame(maxWidth: 960)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(Color(.systemBackground))
-            .sheet(isPresented: $showOutput) { OutputDeviceView() }
-            .sheet(isPresented: $showQueue) { QueueView() }
+        }
+        .sheet(isPresented: $showOutput) { OutputDeviceView() }
+        .sheet(isPresented: $showQueue) { QueueView() }
+    }
+
+    // MARK: - 直向
+
+    private func portraitLayout(_ track: PlayableTrack) -> some View {
+        VStack(spacing: 14) {
+            topBar(track, onVideo: false)
+            Color.clear
+                .frame(maxWidth: 900)
+                .aspectRatio(16 / 9, contentMode: .fit)
+            VStack(spacing: 4) {
+                Text(track.title).font(.title3.bold()).multilineTextAlignment(.center).lineLimit(2)
+                Text(track.creator ?? track.itemTitle).foregroundStyle(.secondary).lineLimit(1)
+                Text(player.bufferStatusText).font(.caption).foregroundStyle(.secondary)
+                errorBanner
+            }
+            seekBar(onVideo: false)
+            mainControls(onVideo: false)
+            secondaryControls(track, onVideo: false)
+            Spacer(minLength: 0)
+        }
+        .padding()
+        .frame(maxWidth: 960)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color(.systemBackground))
+    }
+
+    // MARK: - 橫向全屏（影片）
+
+    private func landscapeLayout(_ track: PlayableTrack) -> some View {
+        ZStack {
+            VStack {
+                topBar(track, onVideo: true)
+                Spacer()
+                VStack(spacing: 10) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title).font(.headline).lineLimit(1)
+                            Text(player.bufferStatusText).font(.caption).foregroundStyle(.white.opacity(0.8))
+                        }
+                        Spacer()
+                        errorBanner
+                    }
+                    seekBar(onVideo: true)
+                    HStack {
+                        mainControls(onVideo: true)
+                        Spacer()
+                        secondaryControls(track, onVideo: true)
+                    }
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+            .background(
+                LinearGradient(colors: [.black.opacity(0.55), .clear, .clear, .black.opacity(0.65)],
+                               startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+            )
+        }
+        .foregroundStyle(.white)
+    }
+
+    private func topBar(_ track: PlayableTrack, onVideo: Bool) -> some View {
+        HStack {
+            Button { player.isExpanded = false } label: {
+                Image(systemName: "chevron.down.circle.fill").font(.title2)
+            }
+            .accessibilityLabel("收起播放器")
+            Spacer()
+            VStack(spacing: 2) {
+                Text(track.itemTitle).font(.caption).lineLimit(1)
+                Text("\(player.engineName) · \(track.format ?? "")\(track.isDerivative ? " · 衍生版" : " · 原檔")")
+                    .font(.caption2)
+            }
+            .foregroundStyle(onVideo ? Color.white.opacity(0.85) : Color.secondary)
+            Spacer()
+            Button {
+                library.toggleFavorite(track: track)
+            } label: {
+                Image(systemName: library.isFavorite(trackID: track.id) ? "heart.fill" : "heart")
+            }
+            .accessibilityLabel("收藏目前檔案")
+            if track.isVideo {
+                Button { toggleOrientation() } label: {
+                    Image(systemName: onVideo ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                }
+                .accessibilityLabel(onVideo ? "退出全屏" : "橫向全屏")
+            }
         }
     }
 
-    private var seekBar: some View {
+    @ViewBuilder
+    private var errorBanner: some View {
+        if let error = player.errorText {
+            HStack(spacing: 10) {
+                Text(error).font(.caption).foregroundStyle(.red)
+                Button("重試") { player.retryPlayback() }
+                    .font(.caption.bold())
+            }
+        }
+    }
+
+    private func toggleOrientation() {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first else { return }
+        let isLandscape = scene.interfaceOrientation.isLandscape
+        let target: UIInterfaceOrientationMask = isLandscape ? .portrait : .landscape
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+    }
+
+    private var seekBar: some View { seekBar(onVideo: false) }
+
+    private func seekBar(onVideo: Bool) -> some View {
         VStack(spacing: 4) {
             Slider(
                 value: Binding(get: { isSeeking ? seekValue : player.currentTime }, set: { seekValue = $0 }),
-                in: 0...max(player.duration, 1),
+                in: 0...max(player.displayDuration, 1),
                 onEditingChanged: { editing in
                     if editing {
                         isSeeking = true
@@ -181,29 +256,31 @@ struct ExpandedPlayerView: View {
                     }
                 }
             )
-            .disabled(player.duration <= 0)
+            .disabled(player.displayDuration <= 0)
             .accessibilityLabel("播放進度")
             HStack {
                 Text(Formatters.duration(isSeeking ? seekValue : player.currentTime))
                 Spacer()
-                Text("緩衝至 \(Formatters.duration(player.playableTime))")
-                Spacer()
-                Text(Formatters.duration(player.duration))
+                if player.playableTime > 0 {
+                    Text("緩衝至 \(Formatters.duration(player.playableTime))")
+                    Spacer()
+                }
+                Text(player.displayDuration > 0 ? Formatters.duration(player.displayDuration) : "--:--")
             }
             .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(onVideo ? Color.white.opacity(0.85) : Color.secondary)
         }
     }
 
-    private var mainControls: some View {
-        HStack(spacing: 24) {
+    private func mainControls(onVideo: Bool) -> some View {
+        HStack(spacing: onVideo ? 28 : 24) {
             Button { player.previous() } label: { Image(systemName: "backward.fill") }
                 .accessibilityLabel("上一首／集")
             Button { player.skip(seconds: -15) } label: { Image(systemName: "gobackward.15") }
                 .accessibilityLabel("後退 15 秒")
             Button { player.togglePlayPause() } label: {
                 Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 58))
+                    .font(.system(size: onVideo ? 52 : 58))
             }
             .accessibilityLabel(player.isPlaying ? "暫停" : "播放")
             Button { player.skip(seconds: 15) } label: { Image(systemName: "goforward.15") }
@@ -214,16 +291,35 @@ struct ExpandedPlayerView: View {
         .font(.title2)
     }
 
-    private var secondaryControls: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 14) {
-                Button { player.toggleShuffle() } label: {
-                    Label("隨機", systemImage: "shuffle")
-                        .foregroundStyle(player.shuffleEnabled ? Color.accentColor : Color.primary)
+    /// 圖示控制列：常用直接按，次要功能收進「更多」選單，不再橫向捲動文字掣。
+    private func secondaryControls(_ track: PlayableTrack, onVideo: Bool) -> some View {
+        HStack(spacing: 22) {
+            Button { showOutput = true } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: player.outputSymbol)
+                    Text(player.outputDescription).font(.caption).lineLimit(1)
                 }
-                Button { player.cycleRepeat() } label: {
-                    Label(player.repeatMode.rawValue, systemImage: player.repeatMode == .one ? "repeat.1" : "repeat")
-                        .foregroundStyle(player.repeatMode == .off ? Color.primary : Color.accentColor)
+            }
+            .accessibilityLabel("輸出裝置：\(player.outputDescription)")
+            Button { player.setSubtitlesEnabled(!player.subtitlesEnabled) } label: {
+                Image(systemName: player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+            }
+            .accessibilityLabel("字幕開關")
+            Button { showQueue = true } label: {
+                Image(systemName: "list.bullet")
+            }
+            .accessibilityLabel("播放隊列")
+            Menu {
+                Button {
+                    player.toggleShuffle()
+                } label: {
+                    Label("隨機播放", systemImage: player.shuffleEnabled ? "checkmark" : "shuffle")
+                }
+                Button {
+                    player.cycleRepeat()
+                } label: {
+                    Label("重複：\(player.repeatMode.rawValue)",
+                          systemImage: player.repeatMode == .one ? "repeat.1" : "repeat")
                 }
                 Menu {
                     ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { rate in
@@ -238,59 +334,55 @@ struct ExpandedPlayerView: View {
                         }
                     }
                 } label: {
-                    Label("\(player.playbackRate.formatted()) 倍", systemImage: "speedometer")
+                    Label("播放速度 \(player.playbackRate.formatted()) 倍", systemImage: "speedometer")
                 }
-                Button { player.setSubtitlesEnabled(!player.subtitlesEnabled) } label: {
-                    Label("字幕", systemImage: player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
-                }
-                trackMenu
-                Button { player.togglePictureInPicture() } label: {
+                trackMenuContent
+                Button {
+                    player.togglePictureInPicture()
+                } label: {
                     Label("子母畫面", systemImage: "rectangle.on.rectangle")
                 }
-                Button { showOutput = true } label: {
-                    Label(player.outputDescription, systemImage: player.outputSymbol)
-                }
-                Button { showQueue = true } label: {
-                    Label("隊列", systemImage: "list.bullet")
-                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
             }
-            .font(.subheadline)
-            .padding(.horizontal, 4)
+            .accessibilityLabel("更多")
         }
+        .font(.title3)
     }
 
-    private var trackMenu: some View {
-        Menu {
-            if !player.audioTracks.isEmpty {
-                Section("音軌") {
-                    ForEach(player.audioTracks) { track in
-                        Button {
-                            player.selectAudioTrack(id: track.id)
-                        } label: {
-                            if track.isEnabled { Label(track.name, systemImage: "checkmark") } else { Text(track.name) }
-                        }
+    @ViewBuilder
+    private var trackMenuContent: some View {
+        if !player.audioTracks.isEmpty {
+            Menu {
+                ForEach(player.audioTracks) { track in
+                    Button {
+                        player.selectAudioTrack(id: track.id)
+                    } label: {
+                        if track.isEnabled { Label(track.name, systemImage: "checkmark") } else { Text(track.name) }
                     }
+                }
+            } label: {
+                Label("音軌", systemImage: "waveform")
+            }
+        }
+        Menu {
+            Button {
+                player.selectSubtitleTrack(id: nil)
+            } label: {
+                if !player.subtitlesEnabled { Label("關閉字幕", systemImage: "checkmark") } else { Text("關閉字幕") }
+            }
+            ForEach(player.subtitleTracks) { track in
+                Button {
+                    player.selectSubtitleTrack(id: track.id)
+                } label: {
+                    if track.isEnabled && player.subtitlesEnabled { Label(track.name, systemImage: "checkmark") } else { Text(track.name) }
                 }
             }
-            Section("字幕軌") {
-                Button {
-                    player.selectSubtitleTrack(id: nil)
-                } label: {
-                    if !player.subtitlesEnabled { Label("關閉字幕", systemImage: "checkmark") } else { Text("關閉字幕") }
-                }
-                ForEach(player.subtitleTracks) { track in
-                    Button {
-                        player.selectSubtitleTrack(id: track.id)
-                    } label: {
-                        if track.isEnabled && player.subtitlesEnabled { Label(track.name, systemImage: "checkmark") } else { Text(track.name) }
-                    }
-                }
-                if player.subtitleTracks.isEmpty {
-                    Text(player.currentTrack?.subtitleURL == nil ? "沒有內嵌或外掛字幕" : "使用外掛字幕檔")
-                }
+            if player.subtitleTracks.isEmpty {
+                Text(player.currentTrack?.subtitleURL == nil ? "沒有內嵌或外掛字幕" : "使用外掛字幕檔")
             }
         } label: {
-            Label("軌道", systemImage: "slider.horizontal.3")
+            Label("字幕軌", systemImage: "captions.bubble")
         }
     }
 }

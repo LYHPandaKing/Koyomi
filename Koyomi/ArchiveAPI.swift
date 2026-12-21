@@ -161,7 +161,9 @@ final class ArchiveAPI {
             mediaType: stringValue(metadata["mediatype"]),
             collections: stringArray(metadata["collection"]),
             files: files,
-            isRestricted: restricted
+            isRestricted: restricted,
+            server: stringValue(object["server"]),
+            dir: stringValue(object["dir"])
         )
     }
 
@@ -322,7 +324,7 @@ enum ChineseVariantExpander {
 enum TrackFactory {
     static func track(detail: ArchiveItemDetail, file: ArchiveFile, quality: StreamingQuality) -> PlayableTrack? {
         let chosen = preferredFile(in: detail, for: file, quality: quality) ?? file
-        guard chosen.isPlayable, let url = chosen.remoteURL(identifier: detail.identifier) else { return nil }
+        guard chosen.isPlayable, let url = detail.fileURL(chosen) else { return nil }
         let subtitle = detail.subtitleFiles.first { $0.stem == chosen.stem || $0.stem == file.stem }
             ?? detail.subtitleFiles.first
         return PlayableTrack(
@@ -334,7 +336,7 @@ enum TrackFactory {
             mediaKind: chosen.kind,
             remoteURLString: url.absoluteString,
             coverURLString: detail.bestCoverURL?.absoluteString,
-            subtitleURLString: subtitle?.remoteURL(identifier: detail.identifier)?.absoluteString,
+            subtitleURLString: subtitle.flatMap { detail.fileURL($0) }?.absoluteString,
             duration: chosen.length,
             size: chosen.size,
             format: chosen.format ?? chosen.fileExtension.uppercased(),
@@ -355,6 +357,40 @@ enum TrackFactory {
             }
         }
         return tracks.sorted { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending }
+    }
+
+    /// 同 folder（或無 folder 時同系列前綴）的全部集數，按檔名次序，供撳單集連播。
+    static func seriesTracks(detail: ArchiveItemDetail, file: ArchiveFile, quality: StreamingQuality) -> (tracks: [PlayableTrack], startIndex: Int) {
+        let all = preferredTracks(detail: detail, quality: quality)
+        let folder = file.folderPath
+        var series: [PlayableTrack]
+        if !folder.isEmpty {
+            series = all.filter { track in
+                let parts = track.fileName.split(separator: "/").map(String.init)
+                return parts.count > 1 && Array(parts.dropLast()) == folder
+            }
+        } else {
+            let prefix = seriesPrefix(file.displayName)
+            series = all.filter { seriesPrefix(($0.fileName as NSString).lastPathComponent) == prefix }
+        }
+        if series.isEmpty { series = all }
+        let chosen = preferredFile(in: detail, for: file, quality: quality) ?? file
+        let index = series.firstIndex { $0.fileName == chosen.name }
+            ?? series.firstIndex { ($0.fileName as NSString).deletingPathExtension.lowercased() == chosen.stem }
+            ?? 0
+        return (series, index)
+    }
+
+    static func seriesPrefix(_ displayName: String) -> String {
+        var stem = (displayName as NSString).deletingPathExtension
+        // 去掉尾部集數編號，餘下作系列名，例如「Ep01 - 標題」與「Show 12」。
+        if let range = stem.range(of: "^(?i)(ep|episode|第)?\s*\d+", options: .regularExpression) {
+            stem = String(stem[range.lowerBound..<stem.endIndex])
+            // 以開頭編號為主的命名無法分系列，退回全名（即不分組）。
+            return displayName
+        }
+        stem = stem.replacingOccurrences(of: "[\s._-]*(?i)(ep|episode|part|第)?\s*\d+\s*$", with: "", options: .regularExpression)
+        return stem.trimmingCharacters(in: .whitespaces).lowercased()
     }
 
     static func preferredFile(in detail: ArchiveItemDetail, for file: ArchiveFile, quality: StreamingQuality) -> ArchiveFile? {
