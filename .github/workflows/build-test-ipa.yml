@@ -1,4 +1,4 @@
-name: Build Koyomi test IPA
+name: Build Koyomi IPA
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: koyomi-test-ipa-${{ github.ref }}
+  group: koyomi-ipa-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -88,21 +88,21 @@ jobs:
           fi
           rm -rf "$APP_PATH/_CodeSignature"
 
-          rm -rf build/Payload build/Koyomi-test-unsigned.ipa
+          rm -rf build/Payload build/Koyomi-unsigned.ipa
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
-          (cd build && zip -qry Koyomi-test-unsigned.ipa Payload)
-          test -s build/Koyomi-test-unsigned.ipa
-          unzip -tq build/Koyomi-test-unsigned.ipa
-          shasum -a 256 build/Koyomi-test-unsigned.ipa | tee build/Koyomi-test-unsigned.ipa.sha256
-          ls -lh build/Koyomi-test-unsigned.ipa
+          (cd build && zip -qry Koyomi-unsigned.ipa Payload)
+          test -s build/Koyomi-unsigned.ipa
+          unzip -tq build/Koyomi-unsigned.ipa
+          shasum -a 256 build/Koyomi-unsigned.ipa | tee build/Koyomi-unsigned.ipa.sha256
+          ls -lh build/Koyomi-unsigned.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Koyomi-test-unsigned-ipa
+          name: Koyomi-unsigned-ipa
           path: |
-            build/Koyomi-test-unsigned.ipa
-            build/Koyomi-test-unsigned.ipa.sha256
+            build/Koyomi-unsigned.ipa
+            build/Koyomi-unsigned.ipa.sha256
           if-no-files-found: error
           retention-days: 30

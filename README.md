@@ -1,20 +1,44 @@
-# Koyomi
+# Koyomi（曆）
 
-Koyomi（曆）是一個為 iPhone 及 iPad 而設的 Internet Archive 播放與收藏項目。
+Koyomi 是為 iPhone 及 iPad 而設的 Internet Archive 影片與音樂 app。最低支援 iOS／iPadOS 17，同一 Universal IPA 可安裝於 iPhone 及 iPad。
 
-目前 repository 只包含小型播放核心測試 app，用於驗證 KSPlayer 2.3.4 在 iPhone／iPad 真機上的格式支援、簽名安裝、背景播放、子母畫面及 AirPlay。完整第一版尚未建立。
+## 第一階段（0.2.0）
 
-## 測試範圍
+- Internet Archive 探索及搜尋：關鍵字、影片／音樂篩選、排序、分頁、封面及下載量；繁簡常見字形查詢擴展
+- 項目詳情：簡介、創作者、日期、語言、collection、identifier、完整檔案清單、原檔／衍生版及受限制標示
+- 播放：AVPlayer 與 FFmpeg 雙引擎、失敗 fallback、隊列、上一首／下一首、seek、±15 秒、速度、隨機／重複、字幕及音軌、子母畫面、背景播放
+- 串流質素：自動模式優先較小衍生版，可選原檔／高質素
+- Now Playing 及遠端控制：標題、創作者、項目、封面、進度、速率，以及播放／暫停／上下首／seek／±15 秒
+- 資料庫：播放清單、收藏、最近播放、續播位置及完成狀態，本機持久保存
+- 下載：背景下載、進度、暫停／續傳、取消、刪除、離線播放、匯出／分享
+- 串流快取：預設 512 MB 上限，可選 256 MB／512 MB／1 GB／2 GB；音樂預載下一兩首，大型影片預載開頭，LRU 清理
+- 輸出裝置：顯示目前 iPhone 喇叭、有線耳機、USB DAC、藍牙或 AirPlay 路線；AirPlay 使用系統選擇器
+- 上載：IA-S3 憑證存入 Keychain、憑證檢查、單一本機檔案上載、metadata／collection、公開警告、進度、取消及處理狀態
+- iPhone 底部導覽及迷你播放器；iPad 側欄及大畫面播放器
+- 設定內保留 MP4／MKV／WebM／FLAC／OGG 開發測試樣本
 
-- iPhone／iPad Universal，最低 iOS／iPadOS 17
-- KSPlayer 2.3.4，AVPlayer 與 FFmpeg 雙引擎
-- Internet Archive 公開樣本：MP4、MKV、WebM、FLAC、OGG
-- 外掛 SRT 測試字幕、內嵌軌資訊、播放速度、進度拖動
-- 背景音樂、子母畫面、AirPlay 入口
-- 引擎、緩衝、輸出裝置及錯誤顯示
+## 尚未實現
 
-GitHub Actions 只編譯未簽名 IPA，不執行模擬器測試。下載 artifact 後需要自行簽名安裝，再按 app 內清單逐項實機測試。
+以下功能屬於後續階段，0.2.0 沒有假按鈕或 stub：
+
+- Google Drive、OneDrive 個人／機構、WebDAV、pCloud 資料夾定時同步
+- 專注同步黑屏前景模式
+- Storage.to 轉存至 Internet Archive
+- DLNA 投放
+- DAC 靜默自動校準及 Hi-Res 設定檔
+- Siri 聲控
+- 超大檔案 IA-S3 分段續傳上載
+- tvOS 及電腦網頁版
+
+## 已知限制
+
+- Internet Archive 一般項目公開可讀，並非私人雲端硬碟。上載前必須確認擁有分享權利。
+- 受限制項目不會被繞過；沒有公開檔案時不能播放或下載。
+- 串流快取及預載可減少等待，但網絡速度持續低於檔案碼率時仍可能緩衝。
+- iOS 不容許 app 直接列出或強制切換所有藍牙／AirPlay 裝置；AirPlay 使用系統選擇器。
+- KSPlayer 2.3.4 的 interlace detector 已關閉，以避開已知整數溢出問題。
+- GitHub Actions 只編譯未簽名 IPA，不執行模擬器測試。編譯及 artifact 驗證不等於實機功能已通過。
 
 ## 授權
 
-Koyomi 使用 KSPlayer 2.3.4。KSPlayer 免費版採用 GPL-3.0；本項目源碼公開，並應按 GPL-3.0 條款分發。第三方授權及樣本來源見 `NOTICE.md`。
+Koyomi 使用 KSPlayer 2.3.4 及 FFmpegKit 6.1.3。KSPlayer 免費版採用 GPL-3.0；本項目源碼公開，並應按 GPL-3.0 條款分發。第三方授權及樣本來源見 `NOTICE.md`。
