@@ -208,7 +208,12 @@ struct ExploreView: View {
                                                description: Text("沒有符合完整關鍵字的影片或音樂。請更改關鍵字或媒體類型。"))
                     }
                 }
-                Section(query.trimmingCharacters(in: .whitespaces).isEmpty ? "熱門探索" : "搜尋結果") {
+                if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    RegionRecommendationsView { item in
+                        open(.item(item, nil))
+                    }
+                }
+                Section(query.trimmingCharacters(in: .whitespaces).isEmpty ? "全球熱門" : "搜尋結果") {
                     if isLoading && items.isEmpty {
                         ForEach(0..<6, id: \.self) { _ in
                             HStack(spacing: 12) {

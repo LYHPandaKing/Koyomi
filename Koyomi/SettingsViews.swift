@@ -20,6 +20,11 @@ struct SettingsView: View {
                     Toggle("續播上次位置", isOn: $library.settings.resumePlayback)
                     Toggle("高清縮圖及封面", isOn: $library.settings.highQualityThumbnails)
                     Toggle("播放器資訊列（OSD）", isOn: $library.settings.playerOSDEnabled)
+                    Picker("首頁地區", selection: $library.settings.homeRegion) {
+                        ForEach(HomeRegion.allCases) { region in
+                            Text(region.rawValue).tag(region.rawValue)
+                        }
+                    }
                     Text("開啟後播放器左上顯示目前時間及加載速度，右上顯示進度及電量；控制介面隱藏時仍會長駐顯示。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
