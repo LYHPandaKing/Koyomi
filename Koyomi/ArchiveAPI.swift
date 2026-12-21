@@ -384,12 +384,12 @@ enum TrackFactory {
     static func seriesPrefix(_ displayName: String) -> String {
         var stem = (displayName as NSString).deletingPathExtension
         // 去掉尾部集數編號，餘下作系列名，例如「Ep01 - 標題」與「Show 12」。
-        if let range = stem.range(of: "^(?i)(ep|episode|第)?\s*\d+", options: .regularExpression) {
+        if let range = stem.range(of: "^(?i)(ep|episode|第)?\\s*\\d+", options: .regularExpression) {
             stem = String(stem[range.lowerBound..<stem.endIndex])
             // 以開頭編號為主的命名無法分系列，退回全名（即不分組）。
             return displayName
         }
-        stem = stem.replacingOccurrences(of: "[\s._-]*(?i)(ep|episode|part|第)?\s*\d+\s*$", with: "", options: .regularExpression)
+        stem = stem.replacingOccurrences(of: "[\\s._-]*(?i)(ep|episode|part|第)?\\s*\\d+\\s*$", with: "", options: .regularExpression)
         return stem.trimmingCharacters(in: .whitespaces).lowercased()
     }
 
