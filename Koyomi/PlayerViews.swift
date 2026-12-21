@@ -63,12 +63,9 @@ struct PlayerSurfaceView: View {
                 }
             }
             .contentShape(Rectangle())
-            .gesture(player.isExpanded && (player.currentTrack?.isVideo ?? false)
-                     ? AnyGesture(tapGestures(width: geometry.size.width))
-                     : AnyGesture(TapGesture().onEnded {}))
-            .simultaneousGesture(player.isExpanded && (player.currentTrack?.isVideo ?? false)
-                                 ? AnyGesture(dragGesture(size: geometry.size))
-                                 : AnyGesture(DragGesture().onEnded { _ in }))
+            .modifier(SurfaceGestures(enabled: player.isExpanded && (player.currentTrack?.isVideo ?? false),
+                                      tap: tapGestures(width: geometry.size.width),
+                                      drag: dragGesture(size: geometry.size)))
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius(size: geometry.size)))
         }
         .accessibilityElement(children: .contain)
@@ -187,6 +184,20 @@ struct PlayerSurfaceView: View {
             }
         }
         .allowsHitTesting(false)
+    }
+}
+
+/// 只在全屏影片時掛手勢，避免迷你播放器誤觸。
+private struct SurfaceGestures<Tap: Gesture, Drag: Gesture>: ViewModifier {
+    var enabled: Bool
+    var tap: Tap
+    var drag: Drag
+    func body(content: Content) -> some View {
+        if enabled {
+            content.gesture(tap).simultaneousGesture(drag)
+        } else {
+            content
+        }
     }
 }
 
