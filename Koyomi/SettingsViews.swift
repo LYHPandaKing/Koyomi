@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
+    @EnvironmentObject private var upload: UploadManager
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var cache: StreamCacheManager
     @EnvironmentObject private var downloads: DownloadManager
@@ -40,6 +41,19 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Section("Internet Archive") {
+                    NavigationLink {
+                        LoginView()
+                    } label: {
+                        Label(upload.hasLoginSession ? "帳戶：\(upload.accountName ?? "已登入")" : "登入 Internet Archive",
+                              systemImage: "person.crop.circle")
+                    }
+                    if upload.hasLoginSession {
+                        NavigationLink {
+                            MyUploadsView()
+                        } label: {
+                            Label("我的上載", systemImage: "tray.full")
+                        }
+                    }
                     NavigationLink {
                         UploadView()
                     } label: {
@@ -94,15 +108,35 @@ struct UploadView: View {
 
     var body: some View {
         Form {
-            Section("IA-S3 憑證") {
-                if upload.hasCredentials {
-                    Label("憑證已存入 Keychain", systemImage: "checkmark.shield.fill")
+            Section("上載憑證") {
+                if upload.hasLoginSession {
+                    Label("已登入：\(upload.accountName ?? "Internet Archive 帳戶")", systemImage: "person.crop.circle.badge.checkmark")
                         .foregroundStyle(.green)
-                    Button("檢查憑證") { Task { await upload.validateCredentials() } }
-                    Button(role: .destructive) { showDeleteCredentials = true } label: {
-                        Text("刪除憑證")
+                }
+                if upload.hasManualCredentials {
+                    Label("手動 IA-S3 keys 已存入 Keychain", systemImage: "key.fill")
+                        .foregroundStyle(.green)
+                }
+                if upload.hasLoginSession && upload.hasManualCredentials {
+                    Picker("現使用憑證", selection: Binding(
+                        get: { upload.credentialSource },
+                        set: { upload.setCredentialSource($0) }
+                    )) {
+                        ForEach(CredentialSource.allCases) { Text($0.rawValue).tag($0) }
                     }
-                } else {
+                } else if upload.hasCredentials {
+                    Text("現使用\(upload.credentialSource.rawValue)憑證上載。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if upload.hasCredentials {
+                    Button("檢查憑證") { Task { await upload.validateCredentials() } }
+                }
+                if upload.hasManualCredentials {
+                    Button(role: .destructive) { showDeleteCredentials = true } label: {
+                        Text("刪除手動 keys")
+                    }
+                }
+                if !upload.hasManualCredentials {
                     TextField("Access Key", text: $accessKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -117,7 +151,7 @@ struct UploadView: View {
                     }
                     .disabled(accessKey.isEmpty || secretKey.isEmpty)
                 }
-                Text("在 archive.org/account/s3.php 取得 IA-S3 keys。憑證只存入此裝置 Keychain，不會寫入 GitHub。")
+                Text("可於設定登入帳戶自動取得 keys，或在此手動貼上 archive.org/account/s3.php 的 IA-S3 keys 作後備。憑證只存入此裝置 Keychain，不會寫入 GitHub。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -206,8 +240,8 @@ struct UploadView: View {
         } message: {
             Text("Internet Archive 一般項目會公開可讀，並非私人雲端硬碟。請確認你擁有上載及分享此檔案的權利。")
         }
-        .confirmationDialog("刪除 IA-S3 憑證？", isPresented: $showDeleteCredentials, titleVisibility: .visible) {
-            Button("刪除憑證", role: .destructive) { upload.deleteCredentials() }
+        .confirmationDialog("刪除手動 IA-S3 keys？", isPresented: $showDeleteCredentials, titleVisibility: .visible) {
+            Button("刪除手動 keys", role: .destructive) { upload.deleteCredentials() }
             Button("取消", role: .cancel) {}
         }
     }
@@ -330,5 +364,226 @@ struct DeveloperTestView: View {
             isDerivative: false,
             localFileName: nil
         )
+    }
+}
+
+
+struct LoginView: View {
+    @EnvironmentObject private var upload: UploadManager
+    @State private var email = ""
+    @State private var password = ""
+    @State private var errorText: String?
+    @State private var confirmLogout = false
+
+    var body: some View {
+        Form {
+            if upload.hasLoginSession {
+                Section("帳戶") {
+                    Label("已登入：\(upload.accountName ?? "Internet Archive 帳戶")",
+                          systemImage: "person.crop.circle.badge.checkmark")
+                        .foregroundStyle(.green)
+                    Text("IA-S3 keys 與登入 cookies 已存入此裝置 Keychain。現使用\(upload.credentialSource.rawValue)憑證上載。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    NavigationLink {
+                        MyUploadsView()
+                    } label: {
+                        Label("我的上載", systemImage: "tray.full")
+                    }
+                    Button(role: .destructive) { confirmLogout = true } label: {
+                        Text("登出")
+                    }
+                }
+            } else {
+                Section("登入 Internet Archive") {
+                    TextField("電郵", text: $email)
+                        .keyboardType(.emailAddress)
+                        .textContentType(.username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("密碼", text: $password)
+                        .textContentType(.password)
+                    if let errorText {
+                        Text(errorText).foregroundStyle(.red)
+                    }
+                    Button {
+                        Task { await performLogin() }
+                    } label: {
+                        HStack {
+                            if upload.isLoggingIn { ProgressView().controlSize(.small) }
+                            Text(upload.isLoggingIn ? "正在登入" : "登入")
+                        }
+                    }
+                    .disabled(email.trimmingCharacters(in: .whitespaces).isEmpty || password.isEmpty || upload.isLoggingIn)
+                    Text("密碼只會傳送至 archive.org 作登入驗證，不會儲存。登入後取得的 IA-S3 keys 與 cookies 只存入此裝置 Keychain。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    Text("亦可不登入，改於上載頁手動貼上 IA-S3 keys。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle("Internet Archive 帳戶")
+        .confirmationDialog("登出 Internet Archive？", isPresented: $confirmLogout, titleVisibility: .visible) {
+            Button("登出", role: .destructive) { upload.logout() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("會清除 Keychain 內的登入 keys 與 cookies。手動貼上的 IA-S3 keys（如有）會保留。")
+        }
+    }
+
+    private func performLogin() async {
+        errorText = nil
+        let result = await upload.login(email: email, password: password)
+        password = ""
+        errorText = result
+    }
+}
+
+struct MyUploadsView: View {
+    @EnvironmentObject private var upload: UploadManager
+    @State private var items: [ArchiveItemSummary] = []
+    @State private var page = 0
+    @State private var total = 0
+    @State private var hasMore = false
+    @State private var isLoading = false
+    @State private var errorText: String?
+    @State private var generation = 0
+
+    private var baseQuery: String? {
+        guard let session = upload.loginSession else { return nil }
+        if !session.screenName.isEmpty && !session.screenName.contains("@") {
+            return "uploader:@\(session.screenName)"
+        }
+        return "uploader:\"\(session.email)\""
+    }
+
+    var body: some View {
+        List {
+            if let identifier = upload.uploadedIdentifier {
+                Section("最近上載") {
+                    NavigationLink {
+                        IdentifierResolverView(identifier: identifier, highlightFileName: nil)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(identifier).font(.headline)
+                            Text(upload.statusText).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            Section {
+                Text("共 \(total) 個項目，已載入 \(items.count) 個")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("剛上載的項目在 Internet Archive 處理期間可能尚未出現在清單，請稍後下拉重新整理。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let errorText {
+                Section {
+                    Label(errorText, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    Button("重新載入") { Task { await load(reset: true) } }
+                }
+            }
+            if items.isEmpty && !isLoading && errorText == nil {
+                Section {
+                    ContentUnavailableView("尚未有上載項目", systemImage: "tray",
+                                           description: Text("登入帳戶上載的項目會顯示在此。"))
+                }
+            }
+            Section("我的上載") {
+                ForEach(items) { item in
+                    NavigationLink {
+                        ItemDetailView(summary: item)
+                    } label: {
+                        HStack(spacing: 12) {
+                            CoverImage(url: item.coverURL, size: 56)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.title).font(.headline).lineLimit(2)
+                                Text([item.year, mediaTypeLabel(item.mediaType)].compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text("已公開／已索引").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+                if hasMore {
+                    Button {
+                        Task { await load(reset: false) }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isLoading { ProgressView() } else { Text("載入更多") }
+                            Spacer()
+                        }
+                    }
+                    .disabled(isLoading)
+                }
+            }
+        }
+        .transaction { transaction in transaction.animation = nil }
+        .navigationTitle("我的上載")
+        .refreshable { await load(reset: true) }
+        .overlay {
+            if isLoading && items.isEmpty { ProgressView("正在載入") }
+        }
+        .task { if items.isEmpty { await load(reset: true) } }
+    }
+
+    private func mediaTypeLabel(_ mediaType: String?) -> String? {
+        switch mediaType {
+        case "movies": return "影片"
+        case "audio": return "音樂"
+        case "texts": return "文字"
+        case "image": return "圖片"
+        case "software": return "軟件"
+        case "data": return "資料"
+        default: return mediaType
+        }
+    }
+
+    private func load(reset: Bool) async {
+        guard let baseQuery else {
+            errorText = "尚未登入。"
+            return
+        }
+        if reset { generation += 1 }
+        let loadGeneration = generation
+        let nextPage = reset ? 1 : page + 1
+        isLoading = true
+        do {
+            let result = try await ArchiveAPI.shared.search(baseQuery: baseQuery, kind: .all,
+                                                            sort: .newest, page: nextPage,
+                                                            restrictToMedia: false)
+            guard loadGeneration == generation, !Task.isCancelled else { return }
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                if reset {
+                    items = result.items
+                } else {
+                    let existing = Set(items.map(\.identifier))
+                    items.append(contentsOf: result.items.filter { !existing.contains($0.identifier) })
+                }
+                page = result.page
+                total = result.total
+                hasMore = result.hasMore
+                errorText = nil
+                isLoading = false
+            }
+        } catch {
+            guard loadGeneration == generation else { return }
+            if ExploreView.isCancellation(error) { return }
+            errorText = items.isEmpty
+                ? "載入失敗：\(error.localizedDescription)"
+                : "載入失敗，現顯示先前結果：\(error.localizedDescription)"
+            isLoading = false
+        }
     }
 }

@@ -38,14 +38,14 @@ final class ArchiveAPI {
     }
 
     /// 集合／上載者／搜尋連結等自訂查詢；baseQuery 為 IA 查詢語法，仍套用媒體篩選。
-    func search(baseQuery: String, kind: MediaKind, sort: ArchiveSort, page: Int, rows: Int = 30) async throws -> SearchPage {
+    func search(baseQuery: String, kind: MediaKind, sort: ArchiveSort, page: Int, rows: Int = 30, restrictToMedia: Bool = true) async throws -> SearchPage {
         let mediaClause: String
         switch kind {
         case .all: mediaClause = "(mediatype:movies OR mediatype:audio)"
         case .video: mediaClause = "mediatype:movies"
         case .audio: mediaClause = "mediatype:audio"
         }
-        let queryString = "\(mediaClause) AND (\(baseQuery))"
+        let queryString = restrictToMedia ? "\(mediaClause) AND (\(baseQuery))" : "(\(baseQuery)) AND NOT mediatype:collection"
         return try await fetchPage(queryString: queryString, sortValue: sort.queryValue, page: page, rows: rows)
     }
 

@@ -3,7 +3,7 @@ import Security
 import UniformTypeIdentifiers
 
 enum KeychainStore {
-    private static let service = "com.koyomi.app.ia-s3"
+    static let serviceName = "com.koyomi.app.ia-s3"
 
     static func save(accessKey: String, secretKey: String) -> Bool {
         delete()
@@ -11,7 +11,7 @@ enum KeychainStore {
         guard let data = value.data(using: .utf8) else { return false }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: serviceName,
             kSecAttrAccount as String: "credentials",
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -22,7 +22,7 @@ enum KeychainStore {
     static func load() -> (accessKey: String, secretKey: String)? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: serviceName,
             kSecAttrAccount as String: "credentials",
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
@@ -39,10 +39,76 @@ enum KeychainStore {
     static func delete() {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: serviceName,
             kSecAttrAccount as String: "credentials"
         ]
         SecItemDelete(query as CFDictionary)
+    }
+}
+
+
+enum CredentialSource: String, CaseIterable, Identifiable {
+    case login = "登入帳戶"
+    case manual = "手動 IA-S3 keys"
+    var id: String { rawValue }
+}
+
+struct LoginSession: Codable {
+    var screenName: String
+    var email: String
+    var accessKey: String
+    var secretKey: String
+    var loggedInUserCookie: String
+    var loggedInSigCookie: String
+}
+
+extension KeychainStore {
+    static func saveData(_ data: Data, account: String) -> Bool {
+        deleteData(account: account)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func loadData(account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
+    }
+
+    static func deleteData(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    static func saveLoginSession(_ session: LoginSession) -> Bool {
+        guard let data = try? JSONEncoder().encode(session) else { return false }
+        return saveData(data, account: "login-session")
+    }
+
+    static func loadLoginSession() -> LoginSession? {
+        guard let data = loadData(account: "login-session") else { return nil }
+        return try? JSONDecoder().decode(LoginSession.self, from: data)
+    }
+
+    static func deleteLoginSession() {
+        deleteData(account: "login-session")
     }
 }
 
@@ -76,8 +142,144 @@ final class UploadManager: NSObject, ObservableObject {
     @Published var state: State = .idle
     @Published var progress: Double = 0
     @Published var statusText = "尚未開始上載"
-    @Published var hasCredentials = KeychainStore.load() != nil
+    @Published var hasCredentials = false
+    @Published var hasManualCredentials = false
+    @Published var hasLoginSession = false
+    @Published var accountName: String?
+    @Published var credentialSource: CredentialSource = .manual
+    @Published var isLoggingIn = false
     @Published var uploadedIdentifier: String?
+
+    override init() {
+        super.init()
+        if let raw = UserDefaults.standard.string(forKey: "koyomi.credentialSource"),
+           let source = CredentialSource(rawValue: raw) {
+            credentialSource = source
+        }
+        refreshCredentialState()
+    }
+
+    var loginSession: LoginSession? { KeychainStore.loadLoginSession() }
+
+    func refreshCredentialState() {
+        hasManualCredentials = KeychainStore.load() != nil
+        let session = KeychainStore.loadLoginSession()
+        hasLoginSession = session != nil
+        accountName = session?.screenName
+        if credentialSource == .login && !hasLoginSession && hasManualCredentials {
+            credentialSource = .manual
+        }
+        if credentialSource == .manual && !hasManualCredentials && hasLoginSession {
+            credentialSource = .login
+        }
+        hasCredentials = effectiveCredentials() != nil
+    }
+
+    func effectiveCredentials() -> (accessKey: String, secretKey: String)? {
+        switch credentialSource {
+        case .login:
+            if let session = KeychainStore.loadLoginSession() {
+                return (session.accessKey, session.secretKey)
+            }
+            return KeychainStore.load()
+        case .manual:
+            if let manual = KeychainStore.load() { return manual }
+            if let session = KeychainStore.loadLoginSession() {
+                return (session.accessKey, session.secretKey)
+            }
+            return nil
+        }
+    }
+
+    func setCredentialSource(_ source: CredentialSource) {
+        credentialSource = source
+        UserDefaults.standard.set(source.rawValue, forKey: "koyomi.credentialSource")
+        refreshCredentialState()
+        statusText = "現使用\(source.rawValue)憑證上載"
+    }
+
+    /// 以電郵及密碼登入。密碼只用於是次請求，不儲存、不記錄。
+    /// 回傳 nil 表示成功，否則為書面語錯誤訊息。
+    func login(email: String, password: String) async -> String? {
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedEmail.contains("@"), !password.isEmpty else {
+            return "請輸入電郵及密碼。"
+        }
+        isLoggingIn = true
+        defer { isLoggingIn = false }
+        var request = URLRequest(url: URL(string: "https://archive.org/services/xauthn/?op=login")!)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("Koyomi/0.2 (iOS; Internet Archive client)", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 30
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encodedEmail = trimmedEmail.addingPercentEncoding(withAllowedCharacters: allowed) ?? trimmedEmail
+        let encodedPassword = password.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+        request.httpBody = "email=\(encodedEmail)&password=\(encodedPassword)".data(using: .utf8)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return code == 200 ? "登入回覆無法辨認，請稍後再試。" : "登入失敗（HTTP \(code)），請稍後再試。"
+            }
+            let success = (object["success"] as? Bool) ?? false
+            let values = object["values"] as? [String: Any] ?? [:]
+            guard success else {
+                let reason = (values["reason"] as? String) ?? (object["error"] as? String) ?? ""
+                switch reason {
+                case "account_not_found":
+                    return "帳戶不存在，請檢查電郵是否正確。"
+                case "account_bad_password":
+                    return "密碼錯誤，請再試一次。"
+                default:
+                    return "登入被拒絕，請檢查電郵及密碼後再試。"
+                }
+            }
+            let s3 = values["s3"] as? [String: Any] ?? [:]
+            let cookies = values["cookies"] as? [String: Any] ?? [:]
+            func cookieValue(_ key: String) -> String {
+                let raw = cookies[key] as? String ?? ""
+                return raw.split(separator: ";", maxSplits: 1).first.map(String.init) ?? raw
+            }
+            guard let access = s3["access"] as? String, !access.isEmpty,
+                  let secret = s3["secret"] as? String, !secret.isEmpty else {
+                return "登入成功但未取得 IA-S3 keys，請改用手動貼上 keys。"
+            }
+            let screenName = (values["screenname"] as? String) ?? trimmedEmail
+            let session = LoginSession(
+                screenName: screenName,
+                email: (values["email"] as? String) ?? trimmedEmail,
+                accessKey: access,
+                secretKey: secret,
+                loggedInUserCookie: cookieValue("logged-in-user"),
+                loggedInSigCookie: cookieValue("logged-in-sig")
+            )
+            guard KeychainStore.saveLoginSession(session) else {
+                return "無法將登入資料存入 Keychain。"
+            }
+            credentialSource = .login
+            UserDefaults.standard.set(CredentialSource.login.rawValue, forKey: "koyomi.credentialSource")
+            refreshCredentialState()
+            statusText = "已登入 \(screenName)"
+            return nil
+        } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain {
+                return "網絡連接失敗，未能登入。請檢查網絡後再試。"
+            }
+            return "登入失敗，請稍後再試。"
+        }
+    }
+
+    func logout() {
+        KeychainStore.deleteLoginSession()
+        if credentialSource == .login {
+            credentialSource = .manual
+            UserDefaults.standard.set(CredentialSource.manual.rawValue, forKey: "koyomi.credentialSource")
+        }
+        refreshCredentialState()
+        statusText = hasManualCredentials ? "已登出；現改用手動 IA-S3 keys" : "已登出"
+    }
 
     private var task: URLSessionUploadTask?
     private lazy var session: URLSession = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
@@ -87,21 +289,29 @@ final class UploadManager: NSObject, ObservableObject {
         let secret = secretKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !access.isEmpty, !secret.isEmpty else { return false }
         let saved = KeychainStore.save(accessKey: access, secretKey: secret)
-        hasCredentials = saved
-        statusText = saved ? "憑證已存入 Keychain" : "無法儲存憑證"
+        if saved {
+            credentialSource = .manual
+            UserDefaults.standard.set(CredentialSource.manual.rawValue, forKey: "koyomi.credentialSource")
+        }
+        refreshCredentialState()
+        statusText = saved ? "手動 IA-S3 keys 已存入 Keychain，現使用手動 keys 上載" : "無法儲存憑證"
         return saved
     }
 
     func deleteCredentials() {
         KeychainStore.delete()
-        hasCredentials = false
-        statusText = "憑證已刪除"
+        if credentialSource == .manual && hasLoginSession {
+            credentialSource = .login
+            UserDefaults.standard.set(CredentialSource.login.rawValue, forKey: "koyomi.credentialSource")
+        }
+        refreshCredentialState()
+        statusText = hasLoginSession ? "手動 keys 已刪除；現改用登入帳戶憑證" : "手動 keys 已刪除"
     }
 
     func validateCredentials() async {
-        guard let credentials = KeychainStore.load() else {
-            state = .failed("尚未儲存 IA-S3 憑證。")
-            statusText = "尚未儲存 IA-S3 憑證"
+        guard let credentials = effectiveCredentials() else {
+            state = .failed("尚未登入或儲存 IA-S3 憑證。")
+            statusText = "尚未登入或儲存 IA-S3 憑證"
             return
         }
         state = .validating
@@ -141,8 +351,8 @@ final class UploadManager: NSObject, ObservableObject {
             state = .failed("請先選擇檔案。")
             return
         }
-        guard let credentials = KeychainStore.load() else {
-            state = .failed("請先儲存 IA-S3 憑證。")
+        guard let credentials = effectiveCredentials() else {
+            state = .failed("請先登入或儲存 IA-S3 憑證。")
             return
         }
         let identifier = draft.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
