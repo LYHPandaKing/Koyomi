@@ -86,6 +86,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("設定")
+            .transaction { $0.animation = nil }
             .onAppear {
                 cache.refreshUsage()
                 downloads.refreshStorage()
@@ -123,50 +124,50 @@ struct UploadView: View {
         Form {
             Section("上載憑證") {
                 if upload.hasLoginSession {
+                    // 已登入：完全隱藏手動 keys，避免意外填寫；已儲存的手動 keys
+                    // 不刪除、不顯示、不使用，登出後才再出現。
                     Label("已登入：\(upload.accountName ?? "Internet Archive 帳戶")", systemImage: "person.crop.circle.badge.checkmark")
                         .foregroundStyle(.green)
-                }
-                if upload.hasManualCredentials {
-                    Label("手動 IA-S3 keys 已存入 Keychain", systemImage: "key.fill")
-                        .foregroundStyle(.green)
-                }
-                if upload.hasLoginSession && upload.hasManualCredentials {
-                    Picker("現使用憑證", selection: Binding(
-                        get: { upload.credentialSource },
-                        set: { upload.setCredentialSource($0) }
-                    )) {
-                        ForEach(CredentialSource.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                } else if upload.hasCredentials {
-                    Text("現使用\(upload.credentialSource.rawValue)憑證上載。")
+                    Text("現使用登入憑證上載，無需填寫 Access Key／Secret Key。")
                         .font(.footnote).foregroundStyle(.secondary)
-                }
-                if upload.hasCredentials {
                     Button("檢查憑證") { Task { await upload.validateCredentials() } }
-                }
-                if upload.hasManualCredentials {
-                    Button(role: .destructive) { showDeleteCredentials = true } label: {
-                        Text("刪除手動 keys")
+                    Button(role: .destructive) { upload.logout() } label: {
+                        Text("登出")
                     }
-                }
-                if !upload.hasManualCredentials {
-                    TextField("Access Key", text: $accessKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("Secret Key", text: $secretKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button("儲存至 Keychain") {
-                        if upload.saveCredentials(accessKey: accessKey, secretKey: secretKey) {
-                            accessKey = ""
-                            secretKey = ""
+                } else {
+                    NavigationLink {
+                        LoginView()
+                    } label: {
+                        Label("登入 Internet Archive（自動取得 keys）", systemImage: "person.crop.circle.badge.plus")
+                    }
+                    DisclosureGroup("進階：手動憑證") {
+                        if upload.hasManualCredentials {
+                            Label("手動 IA-S3 keys 已存入 Keychain，現使用手動憑證上載", systemImage: "key.fill")
+                                .foregroundStyle(.green)
+                            Button("檢查憑證") { Task { await upload.validateCredentials() } }
+                            Button(role: .destructive) { showDeleteCredentials = true } label: {
+                                Text("刪除手動 keys")
+                            }
+                        } else {
+                            TextField("Access Key", text: $accessKey)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            SecureField("Secret Key", text: $secretKey)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("儲存至 Keychain") {
+                                if upload.saveCredentials(accessKey: accessKey, secretKey: secretKey) {
+                                    accessKey = ""
+                                    secretKey = ""
+                                }
+                            }
+                            .disabled(accessKey.isEmpty || secretKey.isEmpty)
                         }
+                        Text("手動貼上 archive.org/account/s3.php 的 IA-S3 keys 作後備。憑證只存入此裝置 Keychain，不會寫入 GitHub。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
-                    .disabled(accessKey.isEmpty || secretKey.isEmpty)
                 }
-                Text("可於設定登入帳戶自動取得 keys，或在此手動貼上 archive.org/account/s3.php 的 IA-S3 keys 作後備。憑證只存入此裝置 Keychain，不會寫入 GitHub。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
 
             Section("檔案") {
@@ -253,6 +254,7 @@ struct UploadView: View {
         } message: {
             Text("Internet Archive 一般項目會公開可讀，並非私人雲端硬碟。請確認你擁有上載及分享此檔案的權利。")
         }
+        .transaction { $0.animation = nil }
         .confirmationDialog("刪除手動 IA-S3 keys？", isPresented: $showDeleteCredentials, titleVisibility: .visible) {
             Button("刪除手動 keys", role: .destructive) { upload.deleteCredentials() }
             Button("取消", role: .cancel) {}

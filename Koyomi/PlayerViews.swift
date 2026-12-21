@@ -313,7 +313,8 @@ struct MiniPlayerView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
+            .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.18), lineWidth: 0.5))
             .shadow(radius: 8, y: 2)
             .sheet(isPresented: $showOutput) { OutputDeviceView() }
         }

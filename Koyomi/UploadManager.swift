@@ -176,19 +176,11 @@ final class UploadManager: NSObject, ObservableObject {
     }
 
     func effectiveCredentials() -> (accessKey: String, secretKey: String)? {
-        switch credentialSource {
-        case .login:
-            if let session = KeychainStore.loadLoginSession() {
-                return (session.accessKey, session.secretKey)
-            }
-            return KeychainStore.load()
-        case .manual:
-            if let manual = KeychainStore.load() { return manual }
-            if let session = KeychainStore.loadLoginSession() {
-                return (session.accessKey, session.secretKey)
-            }
-            return nil
+        // 已登入時只用登入憑證；手動 keys 保留在 Keychain 但不使用，登出後才再選用。
+        if let session = KeychainStore.loadLoginSession() {
+            return (session.accessKey, session.secretKey)
         }
+        return KeychainStore.load()
     }
 
     func setCredentialSource(_ source: CredentialSource) {

@@ -52,6 +52,17 @@ struct RootView: View {
             ZStack(alignment: .topLeading) {
                 mainContent
                     .frame(width: geometry.size.width, height: geometry.size.height)
+                    // Apple Music 式佔位：mini player 用 safeAreaInset 佔位，
+                    // 所有分頁內容底部自動留空，捲到底最後一項完整可見可撳，
+                    // 不再浮層遮擋；鍵盤彈出時亦隨安全區上移。
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if player.currentTrack != nil && !player.isExpanded {
+                            MiniPlayerView()
+                                .padding(.horizontal, 12)
+                                .padding(.top, 4)
+                                .padding(.bottom, horizontalSizeClass == .regular ? 16 : 8)
+                        }
+                    }
 
                 if player.isExpanded {
                     ExpandedPlayerView()
@@ -69,16 +80,6 @@ struct RootView: View {
                         .animation(.easeInOut(duration: 0.25), value: player.isExpanded)
                 }
 
-                if !player.isExpanded {
-                    VStack {
-                        Spacer()
-                        MiniPlayerView()
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, horizontalSizeClass == .regular ? 16 : 64)
-                    }
-                    .frame(width: geometry.size.width, height: geometry.size.height)
-                    .zIndex(4)
-                }
             }
             // 橫向影片全屏貼邊，不被安全區縮成置中細窗。
             .ignoresSafeArea(edges: geometry.size.width > geometry.size.height && isLandscapeVideo ? .all : [])
@@ -159,7 +160,7 @@ struct RootView: View {
             if geometry.size.width > geometry.size.height && isLandscapeVideo { return 0 }
             return geometry.safeAreaInsets.top + 64
         }
-        let bottomPadding: CGFloat = horizontalSizeClass == .regular ? 24 : 72
+        let bottomPadding: CGFloat = horizontalSizeClass == .regular ? 24 : 65
         return geometry.size.height - bottomPadding - surfaceHeight(geometry)
     }
 }
