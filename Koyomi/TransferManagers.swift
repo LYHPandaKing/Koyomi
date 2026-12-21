@@ -369,7 +369,7 @@ final class StreamCacheManager: NSObject, ObservableObject {
         }
     }
 
-    private func refreshUsage() {
+    func refreshUsage() {
         usageBytes = entries.values.reduce(0) { $0 + $1.size } + StreamProxy.shared.segmentUsageBytes
     }
 

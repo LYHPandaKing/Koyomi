@@ -57,7 +57,7 @@ final class ArchiveAPI {
             URLQueryItem(name: "page", value: "\(page)"),
             URLQueryItem(name: "output", value: "json")
         ]
-        for field in ["identifier", "title", "creator", "date", "mediatype", "downloads", "description", "collection", "subject"] {
+        for field in ["identifier", "title", "creator", "date", "mediatype", "downloads", "description", "collection", "subject", "addeddate", "uploader"] {
             items.append(URLQueryItem(name: "fl[]", value: field))
         }
         if let sortValue {
@@ -162,6 +162,8 @@ final class ArchiveAPI {
             collections: stringArray(metadata["collection"]),
             files: files,
             isRestricted: restricted,
+            uploader: stringValue(metadata["uploader"]),
+            subjects: stringArray(metadata["subject"]),
             server: stringValue(object["server"]),
             dir: stringValue(object["dir"])
         )
@@ -233,7 +235,9 @@ final class ArchiveAPI {
             mediaType: stringValue(doc["mediatype"]),
             downloads: intValue(doc["downloads"]),
             description: Formatters.cleanHTML(stringValue(doc["description"])).nilIfEmpty,
-            collections: stringArray(doc["collection"])
+            collections: stringArray(doc["collection"]),
+            addedDate: stringValue(doc["addeddate"]),
+            uploader: stringValue(doc["uploader"])
         )
     }
 

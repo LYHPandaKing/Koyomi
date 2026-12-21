@@ -3,6 +3,7 @@ import SwiftUI
 struct LibraryView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: PlayerController
+    @EnvironmentObject private var upload: UploadManager
     @State private var newPlaylistName = ""
     @State private var showNewPlaylist = false
     @State private var playlistToDelete: Playlist?
@@ -11,6 +12,28 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("我的上載") {
+                    if upload.hasLoginSession {
+                        NavigationLink {
+                            MyUploadsManageView()
+                        } label: {
+                            HStack {
+                                Image(systemName: "tray.full").frame(width: 28)
+                                VStack(alignment: .leading) {
+                                    Text("帳戶：\(upload.accountName ?? "已登入")")
+                                    Text("查看及管理自己上載的項目").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    } else {
+                        NavigationLink {
+                            LoginView()
+                        } label: {
+                            Label("登入 Internet Archive 查看我的上載", systemImage: "person.crop.circle.badge.plus")
+                        }
+                    }
+                }
+
                 Section("播放清單") {
                     if library.playlists.isEmpty {
                         Text("尚未建立播放清單。").foregroundStyle(.secondary)

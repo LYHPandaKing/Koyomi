@@ -53,7 +53,7 @@ struct SettingsView: View {
                     }
                     if upload.hasLoginSession {
                         NavigationLink {
-                            MyUploadsView()
+                            MyUploadsManageView()
                         } label: {
                             Label("我的上載", systemImage: "tray.full")
                         }
@@ -81,6 +81,10 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("設定")
+            .onAppear {
+                cache.refreshUsage()
+                downloads.refreshStorage()
+            }
             .confirmationDialog("清除串流快取？", isPresented: $showClearCache, titleVisibility: .visible) {
                 Button("清除快取", role: .destructive) { cache.clearCache() }
                 Button("取消", role: .cancel) {}
@@ -390,7 +394,7 @@ struct LoginView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     NavigationLink {
-                        MyUploadsView()
+                        MyUploadsManageView()
                     } label: {
                         Label("我的上載", systemImage: "tray.full")
                     }

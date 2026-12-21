@@ -417,6 +417,118 @@ final class UploadManager: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - 項目管理（改 metadata／刪檔／上載入現有項目）
+
+    /// 經官方 Metadata Write API 修改 metadata（JSON Patch，-target=metadata）。
+    /// changes: (欄位, 舊值, 新值)；新值空字串代表移除欄位。回傳 nil 成功，否則書面語錯誤。
+    func modifyMetadata(identifier: String, changes: [(key: String, old: String?, new: String)]) async -> String? {
+        guard let credentials = effectiveCredentials() else { return "尚未登入或儲存 IA-S3 憑證。" }
+        var patches: [[String: Any]] = []
+        for change in changes {
+            let new = change.new.trimmingCharacters(in: .whitespacesAndNewlines)
+            if new.isEmpty {
+                if change.old != nil { patches.append(["op": "remove", "path": "/\(change.key)"]) }
+            } else if change.old == nil {
+                patches.append(["op": "add", "path": "/\(change.key)", "value": new])
+            } else {
+                patches.append(["op": "replace", "path": "/\(change.key)", "value": new])
+            }
+        }
+        guard !patches.isEmpty else { return "沒有需要儲存的變更。" }
+        guard let patchData = try? JSONSerialization.data(withJSONObject: patches),
+              let patchJSON = String(data: patchData, encoding: .utf8) else {
+            return "變更內容無法編碼。"
+        }
+        let encodedID = identifier.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? identifier
+        var request = URLRequest(url: URL(string: "https://archive.org/metadata/\(encodedID)")!)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("LOW \(credentials.accessKey):\(credentials.secretKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("Koyomi/0.2 (iOS; Internet Archive client)", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 60
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encodedPatch = patchJSON.addingPercentEncoding(withAllowedCharacters: allowed) ?? patchJSON
+        request.httpBody = "-target=metadata&-patch=\(encodedPatch)".data(using: .utf8)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(code) {
+                if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let success = object["success"] as? Bool, !success {
+                    return "Internet Archive 拒絕修改，請確認此項目屬於你的帳戶。"
+                }
+                return nil
+            }
+            if code == 401 || code == 403 { return "沒有修改權限，請確認此項目屬於你的帳戶。" }
+            return "修改失敗（HTTP \(code)），請稍後再試。"
+        } catch {
+            return "網絡連接失敗，未能修改。請檢查網絡後再試。"
+        }
+    }
+
+    /// 經 IA-S3 刪除項目內單一檔案。cascade 連同衍生檔一併刪除。
+    /// 系統檔案（如 _meta.xml）IA 不容許刪除。回傳 nil 成功，否則書面語錯誤。
+    func deleteFile(identifier: String, fileName: String, cascade: Bool) async -> String? {
+        guard let credentials = effectiveCredentials() else { return "尚未登入或儲存 IA-S3 憑證。" }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "s3.us.archive.org"
+        let encodedName = fileName.split(separator: "/").map {
+            String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
+        }.joined(separator: "/")
+        components.percentEncodedPath = "/\(identifier)/\(encodedName)"
+        guard let url = components.url else { return "刪除網址無效。" }
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.setValue("LOW \(credentials.accessKey):\(credentials.secretKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("Koyomi/0.2 (iOS; Internet Archive client)", forHTTPHeaderField: "User-Agent")
+        if cascade { request.setValue("1", forHTTPHeaderField: "x-archive-cascade-delete") }
+        // 不保留 history 備份副本，刪除即永久。
+        request.setValue("0", forHTTPHeaderField: "x-archive-keep-old-version")
+        request.timeoutInterval = 120
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(code) || code == 404 { return nil }
+            if code == 401 || code == 403 { return "沒有刪除權限，系統檔案亦不可刪除。" }
+            return "刪除失敗（HTTP \(code)），請稍後再試。"
+        } catch {
+            return "網絡連接失敗，未能刪除。請檢查網絡後再試。"
+        }
+    }
+
+    /// 上載檔案入現有項目，remotePath 可含 folder 路徑（如 資料夾/檔案.mp4）。
+    func uploadFileToItem(identifier: String, fileURL: URL, remotePath: String) async -> String? {
+        guard let credentials = effectiveCredentials() else { return "尚未登入或儲存 IA-S3 憑證。" }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "s3.us.archive.org"
+        let encodedName = remotePath.split(separator: "/").map {
+            String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
+        }.joined(separator: "/")
+        components.percentEncodedPath = "/\(identifier)/\(encodedName)"
+        guard let url = components.url else { return "上載網址無效。" }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue("LOW \(credentials.accessKey):\(credentials.secretKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("Koyomi/0.2 (iOS; Internet Archive client)", forHTTPHeaderField: "User-Agent")
+        if let type = UTType(filenameExtension: (remotePath as NSString).pathExtension)?.preferredMIMEType {
+            request.setValue(type, forHTTPHeaderField: "Content-Type")
+        }
+        request.timeoutInterval = 3600
+        let scoped = fileURL.startAccessingSecurityScopedResource()
+        defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+        do {
+            let (_, response) = try await URLSession.shared.upload(for: request, fromFile: fileURL)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(code) { return nil }
+            if code == 401 || code == 403 { return "沒有上載權限，請確認此項目屬於你的帳戶。" }
+            return "上載失敗（HTTP \(code)），請稍後再試。"
+        } catch {
+            return "網絡連接失敗，未能上載。請檢查網絡後再試。"
+        }
+    }
+
     private func isValidIdentifier(_ value: String) -> Bool {
         guard (5...100).contains(value.count), let first = value.first, first.isLetter || first.isNumber else { return false }
         return value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == ".") }

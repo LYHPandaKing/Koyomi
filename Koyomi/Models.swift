@@ -54,6 +54,8 @@ struct ArchiveItemSummary: Identifiable, Codable, Hashable {
     var downloads: Int?
     var description: String?
     var collections: [String]
+    var addedDate: String? = nil
+    var uploader: String? = nil
     var id: String { identifier }
     var coverURL: URL? { URL(string: "https://archive.org/services/img/\(identifier)") }
     var year: String? {
@@ -147,6 +149,8 @@ struct ArchiveItemDetail: Identifiable, Codable, Hashable {
     var collections: [String]
     var files: [ArchiveFile]
     var isRestricted: Bool
+    var uploader: String? = nil
+    var subjects: [String] = []
     var server: String? = nil
     var dir: String? = nil
     var id: String { identifier }
@@ -283,7 +287,8 @@ struct AppSettings: Codable, Equatable {
 
 enum Formatters {
     static func bytes(_ value: Int64?) -> String {
-        guard let value, value > 0 else { return "大小未知" }
+        guard let value else { return "大小未知" }
+        if value <= 0 { return "0 KB" }
         return ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
     }
     static func duration(_ seconds: TimeInterval?) -> String {
