@@ -326,7 +326,7 @@ struct QueueView: View {
             Spacer()
             if index == player.currentIndex {
                 Image(systemName: player.isPlaying ? "speaker.wave.2.fill" : "pause.circle.fill")
-                    .foregroundStyle(.accentColor)
+                    .foregroundStyle(Color.accentColor)
             }
         }
         .contentShape(Rectangle())

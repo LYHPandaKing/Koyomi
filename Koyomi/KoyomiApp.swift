@@ -45,7 +45,7 @@ enum RootSection: String, CaseIterable, Identifiable {
 struct RootView: View {
     @EnvironmentObject private var player: PlayerController
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @State private var selection: RootSection = .explore
+    @State private var selection: RootSection? = .explore
 
     var body: some View {
         GeometryReader { geometry in
@@ -95,7 +95,7 @@ struct RootView: View {
                 }
                 .navigationTitle("Koyomi")
             } detail: {
-                sectionView(selection)
+                sectionView(selection ?? .explore)
             }
         } else {
             TabView(selection: $selection) {
