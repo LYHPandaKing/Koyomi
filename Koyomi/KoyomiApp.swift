@@ -80,6 +80,8 @@ struct RootView: View {
                     .zIndex(4)
                 }
             }
+            // 橫向影片全屏貼邊，不被安全區縮成置中細窗。
+            .ignoresSafeArea(edges: geometry.size.width > geometry.size.height && isLandscapeVideo ? .all : [])
         }
     }
 

@@ -13,8 +13,9 @@ final class KoyomiOptions: KSOptions {
         videoFilters.removeAll { $0 == "idet" || $0.hasPrefix("idet=") }
         // 向前緩衝目標加大：舊設定影片只有 4 秒，緩衝到約 12 秒便停、
         // 播完即再等。代理平行分段供應下，深度緩衝不會拖慢起播太多。
-        preferredForwardBufferDuration = track.isVideo ? 30 : 15
-        maxBufferDuration = track.isVideo ? 240 : 180
+        // 緩衝目標適中：過大令 FFmpeg 囤積大量幀同記憶體，反而窒。
+        preferredForwardBufferDuration = track.isVideo ? 20 : 15
+        maxBufferDuration = track.isVideo ? 90 : 120
         isAccurateSeek = false
         isSeekedAutoPlay = true
         autoSelectEmbedSubtitle = true
@@ -58,6 +59,13 @@ final class PlayerController: ObservableObject {
     @Published var isExpanded = false
     @Published var sourceURL: URL?
     @Published var options: KoyomiOptions?
+    /// 控制介面顯示（自動隱藏由 ExpandedPlayerView 管理計時）。
+    @Published var controlsVisible = true
+    /// 手勢 HUD（亮度／音量／進退秒數／拖進度預覽），短暫顯示。
+    @Published var hudText: String?
+    @Published var hudSymbol: String = "sun.max.fill"
+    /// OSD 即時加載速度（bytes/sec，平滑後）。
+    @Published var downloadSpeed: Double = 0
 
     let coordinator = KSVideoPlayer.Coordinator()
 
@@ -78,6 +86,11 @@ final class PlayerController: ObservableObject {
     private var usingProxy = false
     private var audioSessionConfiguredForVideo: Bool?
     private var installedSubtitleURL: URL?
+    private var lastNowPlayingUpdate = Date.distantPast
+    private var lastSpeedSample: (bytes: Int64, date: Date)?
+    private var hudClearTask: Task<Void, Never>?
+    private var accumulatedSkip: TimeInterval = 0
+    private var lastSkipTap = Date.distantPast
 
     var currentTrack: PlayableTrack? {
         guard queue.indices.contains(currentIndex) else { return nil }
@@ -217,8 +230,11 @@ final class PlayerController: ObservableObject {
     func seek(to time: TimeInterval) {
         let known = displayDuration
         let target = min(max(0, time), known > 0 ? known : time)
-        isBuffering = true
-        stateText = "正在跳轉"
+        // 已緩衝／已快取位置即時跳，不再彈「正在緩衝」等網絡。
+        let alreadyBuffered = target <= playableTime + 1
+            || (currentTrack.map { StreamProxy.shared.isCached(track: $0, position: target) } ?? false)
+        isBuffering = !alreadyBuffered
+        stateText = alreadyBuffered ? "播放中" : "正在跳轉"
         // 取消舊位置暖段，平行預載目標位置分段，seek 不再長時間等。
         if let track = currentTrack {
             StreamProxy.shared.prioritize(track: track, position: target)
@@ -251,6 +267,38 @@ final class PlayerController: ObservableObject {
         }
         updateNowPlaying()
     }
+
+    func showHUD(symbol: String, text: String) {
+        hudSymbol = symbol
+        hudText = text
+        hudClearTask?.cancel()
+        hudClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            if !Task.isCancelled { self?.hudText = nil }
+        }
+    }
+
+    /// 雙擊左／右進退，連續雙擊累加秒數。
+    func doubleTapSkip(forward: Bool) {
+        let now = Date()
+        if now.timeIntervalSince(lastSkipTap) > 1.2 { accumulatedSkip = 0 }
+        lastSkipTap = now
+        accumulatedSkip += forward ? 10 : -10
+        skip(seconds: forward ? 10 : -10)
+        let total = Int(accumulatedSkip)
+        showHUD(symbol: forward ? "goforward.10" : "gobackward.10",
+                text: total > 0 ? "+\(total) 秒" : "\(total) 秒")
+    }
+
+    /// 系統音量（經 MPVolumeView 的滑桿設定，iOS 沒有公開直接 API）。
+    func setSystemVolume(_ value: Float) {
+        let volumeView = MPVolumeView(frame: .zero)
+        if let slider = volumeView.subviews.compactMap({ $0 as? UISlider }).first {
+            slider.value = min(max(value, 0), 1)
+        }
+    }
+
+    var systemVolume: Float { AVAudioSession.sharedInstance().outputVolume }
 
     func togglePictureInPicture() {
         guard let layer = coordinator.playerLayer, layer.player.pipController != nil else {
@@ -420,6 +468,7 @@ final class PlayerController: ObservableObject {
     }
 
     private func pollPlayer() {
+        updateDownloadSpeed()
         guard let layer = coordinator.playerLayer, currentTrack != nil else {
             updateOutputRoute()
             return
@@ -432,15 +481,43 @@ final class PlayerController: ObservableObject {
             if currentTime > 1 { coordinator.seek(time: currentTime) }
             refreshTracks()
         }
-        currentTime = max(0, player.currentPlaybackTime)
-        if player.duration > 0 { duration = player.duration }
-        playableTime = max(0, player.playableTime)
-        isPlaying = layer.state.isPlaying
-        isBuffering = layer.state == .preparing || layer.state == .buffering
-        stateText = stateText(for: layer.state)
+        // 只在數值真正改變時才寫入 @Published：舊做法每 0.5 秒全量寫入，
+        // 連隊列清單同選單都跟住重繪，捲動疊字、播放窒機。
+        let newTime = max(0, player.currentPlaybackTime)
+        if abs(newTime - currentTime) >= 0.45 { currentTime = newTime }
+        if player.duration > 0, abs(player.duration - duration) >= 0.5 { duration = player.duration }
+        let newPlayable = max(0, player.playableTime)
+        if abs(newPlayable - playableTime) >= 1 { playableTime = newPlayable }
+        let playing = layer.state.isPlaying
+        let buffering = layer.state == .preparing || layer.state == .buffering
+        let stateChanged = playing != isPlaying || buffering != isBuffering
+        if playing != isPlaying { isPlaying = playing }
+        if buffering != isBuffering { isBuffering = buffering }
+        let newStateText = stateText(for: layer.state)
+        if newStateText != stateText { stateText = newStateText }
         saveProgress(force: false)
-        updateNowPlaying()
+        // Now Playing 每 5 秒或狀態改變先更新，系統會按速率自行推算進度。
+        if stateChanged || Date().timeIntervalSince(lastNowPlayingUpdate) >= 5 {
+            lastNowPlayingUpdate = Date()
+            updateNowPlaying()
+        }
         updateOutputRoute()
+    }
+
+    private func updateDownloadSpeed() {
+        let bytes = StreamProxy.shared.totalDownloadedBytes
+        let now = Date()
+        if let last = lastSpeedSample {
+            let elapsed = now.timeIntervalSince(last.date)
+            if elapsed >= 0.9 {
+                let instant = Double(max(0, bytes - last.bytes)) / elapsed
+                let smoothed = downloadSpeed == 0 ? instant : downloadSpeed * 0.55 + instant * 0.45
+                if abs(smoothed - downloadSpeed) > 1024 { downloadSpeed = smoothed }
+                lastSpeedSample = (bytes, now)
+            }
+        } else {
+            lastSpeedSample = (bytes, now)
+        }
     }
 
     private func saveProgress(force: Bool) {
@@ -669,36 +746,32 @@ final class PlayerController: ObservableObject {
     private func updateOutputRoute() {
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         guard let output = outputs.first else {
-            outputDescription = "未知輸出"
-            outputSymbol = "speaker.wave.2"
+            if outputDescription != "未知輸出" { outputDescription = "未知輸出" }
+            if outputSymbol != "speaker.wave.2" { outputSymbol = "speaker.wave.2" }
             return
         }
+        let description: String
+        let symbol: String
         switch output.portType {
         case .builtInSpeaker:
-            outputDescription = "iPhone 喇叭"
-            outputSymbol = "iphone"
+            description = "iPhone 喇叭"; symbol = "iphone"
         case .headphones:
-            outputDescription = output.portName.isEmpty ? "有線耳機" : output.portName
-            outputSymbol = "headphones"
+            description = output.portName.isEmpty ? "有線耳機" : output.portName; symbol = "headphones"
         case .usbAudio:
-            outputDescription = output.portName.isEmpty ? "USB DAC" : output.portName
-            outputSymbol = "hifispeaker"
+            description = output.portName.isEmpty ? "USB DAC" : output.portName; symbol = "hifispeaker"
         case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            outputDescription = output.portName.isEmpty ? "藍牙裝置" : output.portName
-            outputSymbol = "bluetooth"
+            description = output.portName.isEmpty ? "藍牙裝置" : output.portName; symbol = "bluetooth"
         case .airPlay:
-            outputDescription = output.portName.isEmpty ? "AirPlay 裝置" : output.portName
-            outputSymbol = "airplayaudio"
+            description = output.portName.isEmpty ? "AirPlay 裝置" : output.portName; symbol = "airplayaudio"
         case .HDMI:
-            outputDescription = output.portName.isEmpty ? "HDMI" : output.portName
-            outputSymbol = "tv"
+            description = output.portName.isEmpty ? "HDMI" : output.portName; symbol = "tv"
         case .carAudio:
-            outputDescription = output.portName.isEmpty ? "汽車音響" : output.portName
-            outputSymbol = "car"
+            description = output.portName.isEmpty ? "汽車音響" : output.portName; symbol = "car"
         default:
-            outputDescription = output.portName.isEmpty ? "音訊輸出" : output.portName
-            outputSymbol = "speaker.wave.2"
+            description = output.portName.isEmpty ? "音訊輸出" : output.portName; symbol = "speaker.wave.2"
         }
+        if description != outputDescription { outputDescription = description }
+        if symbol != outputSymbol { outputSymbol = symbol }
     }
 
     private func friendlyEngineName(_ raw: String) -> String {

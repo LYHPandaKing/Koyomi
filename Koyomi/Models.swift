@@ -263,6 +263,8 @@ struct AppSettings: Codable, Equatable {
     var subtitlesEnabledByDefault: Bool = true
     var resumePlayback: Bool = true
     var highQualityThumbnails: Bool = true
+    /// 播放器 OSD 資訊列：控制隱藏時仍長駐顯示時間、速度、進度、電量。
+    var playerOSDEnabled: Bool = true
 
     init() {}
 
@@ -275,6 +277,7 @@ struct AppSettings: Codable, Equatable {
         subtitlesEnabledByDefault = try container.decodeIfPresent(Bool.self, forKey: .subtitlesEnabledByDefault) ?? true
         resumePlayback = try container.decodeIfPresent(Bool.self, forKey: .resumePlayback) ?? true
         highQualityThumbnails = try container.decodeIfPresent(Bool.self, forKey: .highQualityThumbnails) ?? true
+        playerOSDEnabled = try container.decodeIfPresent(Bool.self, forKey: .playerOSDEnabled) ?? true
     }
 }
 

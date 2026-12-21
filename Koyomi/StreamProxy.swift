@@ -23,6 +23,34 @@ final class StreamProxy: @unchecked Sendable {
         var upstream: URL
         var size: Int64
         var cacheKey: String
+        var fileExtension: String = ""
+        var mimeType: String = "application/octet-stream"
+    }
+
+    /// 上游實際下載總位元組（供 OSD 加載速度計算；快取命中不計）。
+    private let counterLock = NSLock()
+    private var downloadedBytesTotal: Int64 = 0
+    var totalDownloadedBytes: Int64 {
+        counterLock.lock(); defer { counterLock.unlock() }
+        return downloadedBytesTotal
+    }
+    private func addDownloaded(_ bytes: Int) {
+        counterLock.lock(); downloadedBytesTotal += Int64(bytes); counterLock.unlock()
+    }
+
+    static func mimeType(forExtension ext: String) -> String {
+        switch ext.lowercased() {
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "mkv": return "video/x-matroska"
+        case "webm": return "video/webm"
+        case "mp3": return "audio/mpeg"
+        case "m4a", "aac": return "audio/mp4"
+        case "flac": return "audio/flac"
+        case "ogg", "oga", "opus": return "audio/ogg"
+        case "wav": return "audio/wav"
+        default: return "application/octet-stream"
+        }
     }
 
     private init() {
@@ -46,8 +74,13 @@ final class StreamProxy: @unchecked Sendable {
               let size = track.size, size > 8 * 1024 * 1024 else { return nil }
         guard startIfNeeded() else { return nil }
         let key = Self.cacheKey(for: track)
-        queue.sync { routes[key] = Route(upstream: upstream, size: size, cacheKey: key) }
-        return URL(string: "http://127.0.0.1:\(port)/stream/\(key)")
+        let ext = (track.fileName as NSString).pathExtension.lowercased()
+        queue.sync {
+            routes[key] = Route(upstream: upstream, size: size, cacheKey: key,
+                                fileExtension: ext, mimeType: Self.mimeType(forExtension: ext))
+        }
+        let suffix = ext.isEmpty ? "" : ".\(ext)"
+        return URL(string: "http://127.0.0.1:\(port)/stream/\(key)\(suffix)")
     }
 
     static func cacheKey(for track: PlayableTrack) -> String {
@@ -68,14 +101,33 @@ final class StreamProxy: @unchecked Sendable {
         let offset = Int64(min(max(0, position / duration), 1) * Double(size))
         let firstSegment = offset / Self.segmentBytes
         warmTasks[key]?.cancel()
-        let route = Route(upstream: upstream, size: size, cacheKey: key)
+        let ext = (track.fileName as NSString).pathExtension.lowercased()
+        let route = Route(upstream: upstream, size: size, cacheKey: key,
+                          fileExtension: ext, mimeType: Self.mimeType(forExtension: ext))
+        queue.sync { routes[key] = route }
+        let lastSegment = (size - 1) / Self.segmentBytes
         warmTasks[key] = Task { [weak self] in
             guard let self else { return }
+            // 尾段先暖：不少 MP4 的 moov 索引在檔尾，播放器起播/seek 都要先讀到。
+            _ = await self.segmentData(route: route, index: lastSegment)
             for index in firstSegment..<(firstSegment + 3) {
                 if Task.isCancelled { return }
                 _ = await self.segmentData(route: route, index: index)
             }
         }
+    }
+
+    /// 目標位置分段是否已在快取：已快取 seek 不應再顯示緩衝等待。
+    func isCached(track: PlayableTrack, position: TimeInterval) -> Bool {
+        guard let size = track.size, size > 0, let duration = track.duration, duration > 0 else { return false }
+        let key = Self.cacheKey(for: track)
+        let offset = Int64(min(max(0, position / duration), 1) * Double(size))
+        let index = offset / Self.segmentBytes
+        let route = Route(upstream: track.remoteURL ?? URL(fileURLWithPath: "/"), size: size, cacheKey: key)
+        let url = segmentURL(route: route, index: index)
+        let expected = min(Self.segmentBytes, size - index * Self.segmentBytes)
+        let attrs = try? fileManager.attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.int64Value == expected
     }
 
     func cancelWarm(track: PlayableTrack) {
@@ -176,7 +228,7 @@ final class StreamProxy: @unchecked Sendable {
         guard parts.count >= 2 else { connection.cancel(); return }
         let method = parts[0].uppercased()
         let path = parts[1]
-        let key = (path as NSString).lastPathComponent
+        let key = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
         let route = queue.sync { routes[key] }
         guard let route else {
             send(connection, status: "404 Not Found", headers: ["Content-Length": "0"], body: nil)
@@ -211,7 +263,7 @@ final class StreamProxy: @unchecked Sendable {
         var headers: [String: String] = [
             "Content-Length": "\(length)",
             "Accept-Ranges": "bytes",
-            "Content-Type": "application/octet-stream",
+            "Content-Type": route.mimeType,
             "Connection": "close"
         ]
         if isRange {
@@ -235,9 +287,13 @@ final class StreamProxy: @unchecked Sendable {
             let sliceStart = Int(offset - segmentStart)
             let sliceEnd = min(segment.count, Int(rangeEnd - segmentStart) + 1)
             guard sliceStart < sliceEnd else { break }
-            let slice = segment.subdata(in: sliceStart..<sliceEnd)
-            let sent = await sendData(connection, slice)
-            if !sent { return }
+            var chunkStart = sliceStart
+            while chunkStart < sliceEnd {
+                let chunkEnd = min(chunkStart + 256 * 1024, sliceEnd)
+                let sent = await sendData(connection, segment.subdata(in: chunkStart..<chunkEnd))
+                if !sent { return }
+                chunkStart = chunkEnd
+            }
             offset = segmentStart + Int64(sliceEnd)
         }
         connection.cancel()
@@ -255,7 +311,7 @@ final class StreamProxy: @unchecked Sendable {
         let end = min(start + Self.segmentBytes, route.size) - 1
         let expected = Int(end - start + 1)
         let fileURL = segmentURL(route: route, index: index)
-        if let cached = try? Data(contentsOf: fileURL), cached.count == expected {
+        if let cached = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]), cached.count == expected {
             try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
             return cached
         }
@@ -295,7 +351,10 @@ final class StreamProxy: @unchecked Sendable {
             combined.append(data)
         }
         guard combined.count == expected else { return nil }
-        try? combined.write(to: fileURL, options: [.atomic])
+        addDownloaded(combined.count)
+        // 寫檔放背景，避免阻塞供應播放器的任務。
+        let toWrite = combined
+        Task.detached(priority: .utility) { try? toWrite.write(to: fileURL, options: [.atomic]) }
         return combined
     }
 
