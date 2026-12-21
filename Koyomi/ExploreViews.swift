@@ -98,21 +98,34 @@ actor CoverImageLoader {
     }
 }
 
+enum ExploreRoute: Hashable {
+    case item(ArchiveItemSummary, String?)
+    case identifier(String, String?)
+    case collection(String)
+    case uploader(String)
+    case rawSearch(String)
+}
+
 struct ExploreView: View {
     @EnvironmentObject private var library: LibraryStore
+    @State private var path: [ExploreRoute] = []
     @State private var query = ""
     @State private var kind: MediaKind = .all
-    @State private var sort: ArchiveSort = .downloads
+    @State private var sort: ArchiveSort = .relevance
     @State private var items: [ArchiveItemSummary] = []
     @State private var page = 0
     @State private var total = 0
     @State private var hasMore = false
     @State private var isLoading = false
     @State private var errorText: String?
+    @State private var linkNotice: String?
     @State private var searchTask: Task<Void, Never>?
+    @State private var generation = 0
+    @State private var suppressNextQueryChange = false
+    @State private var hasSearched = false
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 Section {
                     Picker("媒體類型", selection: $kind) {
@@ -122,54 +135,55 @@ struct ExploreView: View {
                     Picker("排序", selection: $sort) {
                         ForEach(ArchiveSort.allCases) { Text($0.rawValue).tag($0) }
                     }
-                    if total > 0 {
+                    if hasSearched {
                         Text("共 \(total) 個項目，已載入 \(items.count) 個")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                    if isLoading {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在載入").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if let linkNotice {
+                    Section {
+                        Label(linkNotice, systemImage: "link.badge.plus")
+                            .foregroundStyle(.orange)
+                    }
+                }
+                if let identifier = ArchiveLinkParser.identifierSuggestion(query) {
+                    Section {
+                        Button {
+                            open(.identifier(identifier, nil))
+                        } label: {
+                            Label("直接開啟項目 \(identifier)", systemImage: "arrow.up.forward.app")
+                        }
                     }
                 }
                 if let errorText {
                     Section {
                         Label(errorText, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.red)
-                        Button("重新載入") { Task { await load(reset: true) } }
+                        Button("重新載入") { scheduleSearch(immediate: true) }
                     }
                 }
-                if items.isEmpty && !isLoading && errorText == nil {
+                if items.isEmpty && !isLoading && errorText == nil && hasSearched {
                     Section {
-                        ContentUnavailableView("找不到項目", systemImage: "magnifyingglass", description: Text("請更改關鍵字或媒體類型。"))
+                        ContentUnavailableView("找不到項目", systemImage: "magnifyingglass",
+                                               description: Text("沒有符合完整關鍵字的影片或音樂。請更改關鍵字或媒體類型。"))
                     }
                 }
-                Section(query.isEmpty ? "熱門探索" : "搜尋結果") {
+                Section(query.trimmingCharacters(in: .whitespaces).isEmpty ? "熱門探索" : "搜尋結果") {
                     ForEach(items) { item in
-                        NavigationLink(value: item) {
-                            HStack(spacing: 12) {
-                                CoverImage(url: item.coverURL, size: 64)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.title).font(.headline).lineLimit(2)
-                                    Text([item.creator, item.year, item.mediaType == "audio" ? "音樂" : "影片"].compactMap { $0 }.joined(separator: " · "))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                    Label(Formatters.count(item.downloads), systemImage: "arrow.down.circle")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button {
-                                    library.toggleFavorite(item: item)
-                                } label: {
-                                    Image(systemName: library.isFavorite(itemID: item.identifier) ? "heart.fill" : "heart")
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(library.isFavorite(itemID: item.identifier) ? "取消收藏" : "收藏")
-                            }
-                            .padding(.vertical, 4)
+                        NavigationLink(value: ExploreRoute.item(item, nil)) {
+                            itemRow(item)
                         }
                     }
                     if hasMore {
                         Button {
-                            Task { await load(reset: false) }
+                            loadMore()
                         } label: {
                             HStack {
                                 Spacer()
@@ -181,60 +195,387 @@ struct ExploreView: View {
                     }
                 }
             }
+            .transaction { transaction in
+                // 避免清單內容更換時與篩選／排序列產生重疊殘影動畫。
+                transaction.animation = nil
+            }
             .navigationTitle("探索")
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜尋標題、創作者或關鍵字")
-            .navigationDestination(for: ArchiveItemSummary.self) { item in
-                ItemDetailView(summary: item)
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "搜尋關鍵字，或貼上 Internet Archive 連結")
+            .navigationDestination(for: ExploreRoute.self) { route in
+                destination(route)
             }
             .refreshable { await load(reset: true) }
-            .overlay {
-                if isLoading && items.isEmpty { ProgressView("正在載入") }
-            }
             .task {
-                if items.isEmpty { await load(reset: true) }
+                if !hasSearched { await load(reset: true) }
             }
-            .onChange(of: query) { _, _ in scheduleSearch() }
+            .onChange(of: query) { _, newValue in handleQueryChange(newValue) }
             .onChange(of: kind) { _, _ in scheduleSearch(immediate: true) }
             .onChange(of: sort) { _, _ in scheduleSearch(immediate: true) }
         }
     }
 
-    private func scheduleSearch(immediate: Bool = false) {
-        searchTask?.cancel()
-        searchTask = Task {
-            if !immediate {
-                try? await Task.sleep(nanoseconds: 450_000_000)
-                guard !Task.isCancelled else { return }
-            }
-            await load(reset: true)
+    @ViewBuilder
+    private func destination(_ route: ExploreRoute) -> some View {
+        switch route {
+        case .item(let summary, let fileName):
+            ItemDetailView(summary: summary, highlightFileName: fileName)
+        case .identifier(let identifier, let fileName):
+            IdentifierResolverView(identifier: identifier, highlightFileName: fileName)
+        case .collection(let identifier):
+            ArchiveListView(title: "集合", baseQuery: "collection:\"\(identifier)\"")
+        case .uploader(let user):
+            ArchiveListView(title: "@\(user) 的項目", baseQuery: "uploader:@\(user)")
+        case .rawSearch(let rawQuery):
+            ArchiveListView(title: "搜尋結果", baseQuery: rawQuery)
         }
     }
 
-    private func load(reset: Bool) async {
-        guard !isLoading else { return }
+    private func itemRow(_ item: ArchiveItemSummary) -> some View {
+        HStack(spacing: 12) {
+            CoverImage(url: item.coverURL, size: 64)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.title).font(.headline).lineLimit(2)
+                Text([item.creator, item.year, item.mediaType == "audio" ? "音樂" : "影片"].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Label(Formatters.count(item.downloads), systemImage: "arrow.down.circle")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                library.toggleFavorite(item: item)
+            } label: {
+                Image(systemName: library.isFavorite(itemID: item.identifier) ? "heart.fill" : "heart")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(library.isFavorite(itemID: item.identifier) ? "取消收藏" : "收藏")
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func handleQueryChange(_ newValue: String) {
+        if suppressNextQueryChange {
+            suppressNextQueryChange = false
+            return
+        }
+        if let destination = ArchiveLinkParser.parse(newValue) {
+            searchTask?.cancel()
+            generation += 1
+            isLoading = false
+            switch destination {
+            case .item(let identifier, let fileName):
+                linkNotice = nil
+                open(.identifier(identifier, fileName))
+            case .collection(let identifier):
+                linkNotice = nil
+                open(.collection(identifier))
+            case .uploader(let user):
+                linkNotice = nil
+                open(.uploader(user))
+            case .search(let rawQuery):
+                linkNotice = nil
+                if rawQuery.contains(":") {
+                    open(.rawSearch(rawQuery))
+                } else {
+                    suppressNextQueryChange = true
+                    query = rawQuery
+                    scheduleSearch(immediate: true)
+                }
+            case .invalid(let message):
+                linkNotice = message
+            }
+            return
+        }
+        linkNotice = nil
+        scheduleSearch()
+    }
+
+    private func open(_ route: ExploreRoute) {
+        suppressNextQueryChange = true
+        query = ""
+        path.append(route)
+    }
+
+    private func scheduleSearch(immediate: Bool = false) {
+        searchTask?.cancel()
+        generation += 1
+        let scheduledGeneration = generation
+        searchTask = Task {
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard !Task.isCancelled, scheduledGeneration == generation else { return }
+            }
+            await load(reset: true, expectedGeneration: scheduledGeneration)
+        }
+    }
+
+    private func loadMore() {
+        guard !isLoading, hasMore else { return }
+        let currentGeneration = generation
+        searchTask = Task {
+            await load(reset: false, expectedGeneration: currentGeneration)
+        }
+    }
+
+    private func load(reset: Bool, expectedGeneration: Int? = nil) async {
+        let loadGeneration: Int
+        if let expectedGeneration {
+            loadGeneration = expectedGeneration
+        } else {
+            generation += 1
+            loadGeneration = generation
+        }
+        let querySnapshot = query
+        let kindSnapshot = kind
+        let sortSnapshot = sort
+        let nextPage = reset ? 1 : page + 1
+        isLoading = true
+        do {
+            let result = try await ArchiveAPI.shared.search(query: querySnapshot, kind: kindSnapshot,
+                                                            sort: sortSnapshot, page: nextPage)
+            guard loadGeneration == generation, !Task.isCancelled else { return }
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                if reset {
+                    items = result.items
+                } else {
+                    let existing = Set(items.map(\.identifier))
+                    items.append(contentsOf: result.items.filter { !existing.contains($0.identifier) })
+                }
+                page = result.page
+                total = result.total
+                hasMore = result.hasMore
+                errorText = nil
+                hasSearched = true
+                isLoading = false
+            }
+        } catch {
+            guard loadGeneration == generation else { return }
+            if Self.isCancellation(error) {
+                // 取消舊請求不是錯誤，不顯示。
+                return
+            }
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                errorText = items.isEmpty
+                    ? "載入失敗：\(error.localizedDescription)"
+                    : "載入失敗，現顯示先前結果：\(error.localizedDescription)"
+                isLoading = false
+            }
+        }
+    }
+
+    static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
+}
+
+/// 貼上連結或直接輸入 identifier 時，先讀 metadata 分辨項目與集合，再原生呈現。
+struct IdentifierResolverView: View {
+    var identifier: String
+    var highlightFileName: String?
+    @State private var detail: ArchiveItemDetail?
+    @State private var errorText: String?
+    @State private var isLoading = true
+
+    var body: some View {
+        Group {
+            if let detail {
+                if detail.mediaType == "collection" {
+                    ArchiveListView(title: detail.title, baseQuery: "collection:\"\(detail.identifier)\"")
+                } else {
+                    ItemDetailView(summary: detail.summary, highlightFileName: highlightFileName, preloadedDetail: detail)
+                }
+            } else if isLoading {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在開啟項目").foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ContentUnavailableView("無法開啟", systemImage: "exclamationmark.triangle",
+                                       description: Text(errorText ?? "找不到此項目。"))
+            }
+        }
+        .navigationTitle(detail?.title ?? identifier)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+    }
+
+    private func load() async {
         isLoading = true
         errorText = nil
-        let nextPage = reset ? 1 : page + 1
         do {
-            let result = try await ArchiveAPI.shared.search(query: query, kind: kind, sort: sort, page: nextPage)
-            if reset {
-                items = result.items
-            } else {
-                let existing = Set(items.map(\.identifier))
-                items.append(contentsOf: result.items.filter { !existing.contains($0.identifier) })
-            }
-            page = result.page
-            total = result.total
-            hasMore = result.hasMore
+            detail = try await ArchiveAPI.shared.itemDetail(identifier: identifier)
         } catch {
-            errorText = error.localizedDescription
+            if !ExploreView.isCancellation(error) {
+                errorText = "找不到項目「\(identifier)」或載入失敗：\(error.localizedDescription)"
+            }
         }
         isLoading = false
     }
 }
 
+/// 集合／上載者／搜尋連結的原生清單，可篩選、排序及分頁。
+struct ArchiveListView: View {
+    var title: String
+    var baseQuery: String
+    @EnvironmentObject private var library: LibraryStore
+    @State private var kind: MediaKind = .all
+    @State private var sort: ArchiveSort = .downloads
+    @State private var items: [ArchiveItemSummary] = []
+    @State private var page = 0
+    @State private var total = 0
+    @State private var hasMore = false
+    @State private var isLoading = false
+    @State private var errorText: String?
+    @State private var generation = 0
+    @State private var searchTask: Task<Void, Never>?
+
+    var body: some View {
+        List {
+            Section {
+                Picker("媒體類型", selection: $kind) {
+                    ForEach(MediaKind.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Picker("排序", selection: $sort) {
+                    ForEach(ArchiveSort.allCases) { Text($0.rawValue).tag($0) }
+                }
+                Text("共 \(total) 個項目，已載入 \(items.count) 個")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let errorText {
+                Section {
+                    Label(errorText, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    Button("重新載入") { schedule(immediate: true) }
+                }
+            }
+            if items.isEmpty && !isLoading && errorText == nil {
+                Section {
+                    ContentUnavailableView("找不到項目", systemImage: "magnifyingglass",
+                                           description: Text("此清單沒有符合條件的影片或音樂。"))
+                }
+            }
+            Section {
+                ForEach(items) { item in
+                    NavigationLink(value: ExploreRoute.item(item, nil)) {
+                        HStack(spacing: 12) {
+                            CoverImage(url: item.coverURL, size: 64)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.title).font(.headline).lineLimit(2)
+                                Text([item.creator, item.year, item.mediaType == "audio" ? "音樂" : "影片"].compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Label(Formatters.count(item.downloads), systemImage: "arrow.down.circle")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                library.toggleFavorite(item: item)
+                            } label: {
+                                Image(systemName: library.isFavorite(itemID: item.identifier) ? "heart.fill" : "heart")
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(library.isFavorite(itemID: item.identifier) ? "取消收藏" : "收藏")
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+                if hasMore {
+                    Button {
+                        loadMore()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isLoading { ProgressView() } else { Text("載入更多") }
+                            Spacer()
+                        }
+                    }
+                    .disabled(isLoading)
+                }
+            }
+        }
+        .transaction { transaction in transaction.animation = nil }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await load(reset: true) }
+        .task { if items.isEmpty { await load(reset: true) } }
+        .onChange(of: kind) { _, _ in schedule(immediate: true) }
+        .onChange(of: sort) { _, _ in schedule(immediate: true) }
+    }
+
+    private func schedule(immediate: Bool) {
+        searchTask?.cancel()
+        generation += 1
+        let scheduled = generation
+        searchTask = Task {
+            await load(reset: true, expectedGeneration: scheduled)
+        }
+    }
+
+    private func loadMore() {
+        guard !isLoading, hasMore else { return }
+        let current = generation
+        searchTask = Task { await load(reset: false, expectedGeneration: current) }
+    }
+
+    private func load(reset: Bool, expectedGeneration: Int? = nil) async {
+        let loadGeneration: Int
+        if let expectedGeneration {
+            loadGeneration = expectedGeneration
+        } else {
+            generation += 1
+            loadGeneration = generation
+        }
+        let kindSnapshot = kind
+        let sortSnapshot = sort
+        let nextPage = reset ? 1 : page + 1
+        isLoading = true
+        do {
+            let result = try await ArchiveAPI.shared.search(baseQuery: baseQuery, kind: kindSnapshot,
+                                                            sort: sortSnapshot, page: nextPage)
+            guard loadGeneration == generation, !Task.isCancelled else { return }
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                if reset {
+                    items = result.items
+                } else {
+                    let existing = Set(items.map(\.identifier))
+                    items.append(contentsOf: result.items.filter { !existing.contains($0.identifier) })
+                }
+                page = result.page
+                total = result.total
+                hasMore = result.hasMore
+                errorText = nil
+                isLoading = false
+            }
+        } catch {
+            guard loadGeneration == generation else { return }
+            if ExploreView.isCancellation(error) { return }
+            errorText = items.isEmpty
+                ? "載入失敗：\(error.localizedDescription)"
+                : "載入失敗，現顯示先前結果：\(error.localizedDescription)"
+            isLoading = false
+        }
+    }
+}
+
 struct ItemDetailView: View {
     var summary: ArchiveItemSummary
+    var highlightFileName: String? = nil
+    var preloadedDetail: ArchiveItemDetail? = nil
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: PlayerController
     @EnvironmentObject private var downloads: DownloadManager
@@ -244,10 +585,39 @@ struct ItemDetailView: View {
     @State private var playlistTrack: PlayableTrack?
     @State private var showAllFiles = false
 
+    init(summary: ArchiveItemSummary, highlightFileName: String? = nil, preloadedDetail: ArchiveItemDetail? = nil) {
+        self.summary = summary
+        self.highlightFileName = highlightFileName
+        self.preloadedDetail = preloadedDetail
+        _detail = State(initialValue: preloadedDetail)
+    }
+
+    private func isHighlighted(_ file: ArchiveFile) -> Bool {
+        guard let highlightFileName else { return false }
+        return file.name == highlightFileName || file.displayName == (highlightFileName as NSString).lastPathComponent
+    }
+
     var body: some View {
+        ScrollViewReader { proxy in
         List {
             if let detail {
                 header(detail)
+                if highlightFileName != nil,
+                   let highlighted = detail.files.first(where: { isHighlighted($0) }) {
+                    Section("連結指定檔案") {
+                        Text(highlighted.displayName).font(.subheadline)
+                        if let track = TrackFactory.track(detail: detail, file: highlighted, quality: library.settings.streamingQuality) {
+                            Button {
+                                player.play(track: track)
+                            } label: {
+                                Label("播放此檔案", systemImage: "play.fill")
+                            }
+                        } else {
+                            Text(highlighted.isPrivate ? "此檔案受限制，不可播放或下載。" : "此檔案不是可播放的影片或音樂。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 actions(detail)
                 if let description = detail.description {
                     Section("簡介") {
@@ -269,6 +639,22 @@ struct ItemDetailView: View {
         .refreshable { await load() }
         .sheet(item: $playlistTrack) { track in
             PlaylistPickerView(track: track)
+        }
+        .onChange(of: detail?.identifier) { _, _ in
+            scrollToHighlighted(proxy)
+        }
+        .task(id: detail?.identifier) {
+            scrollToHighlighted(proxy)
+        }
+        }
+    }
+
+    private func scrollToHighlighted(_ proxy: ScrollViewProxy) {
+        guard let detail, let file = detail.files.first(where: { isHighlighted($0) }) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            withAnimation(.easeInOut(duration: 0.3)) {
+                proxy.scrollTo("file-\(file.name)", anchor: .center)
+            }
         }
     }
 
@@ -332,11 +718,11 @@ struct ItemDetailView: View {
 
     private func metadata(_ detail: ArchiveItemDetail) -> some View {
         Section("資料") {
-            LabeledContent("Identifier", value: detail.identifier)
+            LabeledContent("項目編號", value: detail.identifier)
             if let creator = detail.creator { LabeledContent("創作者", value: creator) }
             if let date = detail.date { LabeledContent("日期", value: date) }
             if let language = detail.language { LabeledContent("語言", value: language) }
-            if !detail.collections.isEmpty { LabeledContent("Collection", value: detail.collections.joined(separator: "、")) }
+            if !detail.collections.isEmpty { LabeledContent("所屬集合", value: detail.collections.joined(separator: "、")) }
             LabeledContent("檔案總數", value: "\(detail.files.count)")
             LabeledContent("可播放檔案", value: "\(detail.playableFiles.count)")
             LabeledContent("字幕檔案", value: "\(detail.subtitleFiles.count)")
@@ -414,6 +800,8 @@ struct ItemDetailView: View {
             }
         }
         .padding(.vertical, 2)
+        .listRowBackground(isHighlighted(file) ? Color.accentColor.opacity(0.18) : nil)
+        .id("file-\(file.name)")
     }
 
     private func load() async {
@@ -422,7 +810,9 @@ struct ItemDetailView: View {
         do {
             detail = try await ArchiveAPI.shared.itemDetail(identifier: summary.identifier)
         } catch {
-            errorText = error.localizedDescription
+            if !ExploreView.isCancellation(error) {
+                errorText = "載入失敗：\(error.localizedDescription)"
+            }
         }
         isLoading = false
     }

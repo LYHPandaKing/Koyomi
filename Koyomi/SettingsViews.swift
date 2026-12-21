@@ -54,7 +54,7 @@ struct SettingsView: View {
                     }
                 }
                 Section("關於") {
-                    LabeledContent("版本", value: "0.2.0（2）")
+                    LabeledContent("版本", value: "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0")（\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "4")）")
                     LabeledContent("最低系統", value: "iOS／iPadOS 17")
                     LabeledContent("播放核心", value: "KSPlayer 2.3.4 · FFmpegKit 6.1.3")
                     Text("Koyomi 包含以 GPL-3.0 授權的 KSPlayer。原始碼公開於 GitHub：LYHPandaKing/Koyomi。Internet Archive 項目一般為公開可讀，上載前請確認你擁有分享權利。")

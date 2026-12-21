@@ -29,17 +29,38 @@ final class ArchiveAPI {
     }
 
     func search(query: String, kind: MediaKind, sort: ArchiveSort, page: Int, rows: Int = 30) async throws -> SearchPage {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if sort == .relevance, !trimmed.isEmpty {
+            return try await tieredRelevanceSearch(query: trimmed, kind: kind, page: page, rows: rows)
+        }
+        return try await fetchPage(queryString: buildQuery(query: trimmed, kind: kind),
+                                   sortValue: sort.queryValue, page: page, rows: rows)
+    }
+
+    /// 集合／上載者／搜尋連結等自訂查詢；baseQuery 為 IA 查詢語法，仍套用媒體篩選。
+    func search(baseQuery: String, kind: MediaKind, sort: ArchiveSort, page: Int, rows: Int = 30) async throws -> SearchPage {
+        let mediaClause: String
+        switch kind {
+        case .all: mediaClause = "(mediatype:movies OR mediatype:audio)"
+        case .video: mediaClause = "mediatype:movies"
+        case .audio: mediaClause = "mediatype:audio"
+        }
+        let queryString = "\(mediaClause) AND (\(baseQuery))"
+        return try await fetchPage(queryString: queryString, sortValue: sort.queryValue, page: page, rows: rows)
+    }
+
+    private func fetchPage(queryString: String, sortValue: String?, page: Int, rows: Int) async throws -> SearchPage {
         var components = URLComponents(string: "https://archive.org/advancedsearch.php")!
         var items: [URLQueryItem] = [
-            URLQueryItem(name: "q", value: buildQuery(query: query, kind: kind)),
+            URLQueryItem(name: "q", value: queryString),
             URLQueryItem(name: "rows", value: "\(rows)"),
             URLQueryItem(name: "page", value: "\(page)"),
             URLQueryItem(name: "output", value: "json")
         ]
-        for field in ["identifier", "title", "creator", "date", "mediatype", "downloads", "description", "collection"] {
+        for field in ["identifier", "title", "creator", "date", "mediatype", "downloads", "description", "collection", "subject"] {
             items.append(URLQueryItem(name: "fl[]", value: field))
         }
-        if let sortValue = sort.queryValue {
+        if let sortValue {
             items.append(URLQueryItem(name: "sort[]", value: sortValue))
         }
         components.queryItems = items
@@ -50,6 +71,73 @@ final class ArchiveAPI {
         let docs = response["docs"] as? [[String: Any]] ?? []
         let summaries = docs.compactMap(parseSummary)
         return SearchPage(items: summaries, total: total, page: page, hasMore: page * rows < total)
+    }
+
+    private func count(queryString: String) async throws -> Int {
+        let page = try await fetchPage(queryString: queryString, sortValue: nil, page: 1, rows: 0)
+        return page.total
+    }
+
+    /// 相關程度分層查詢，確保分頁一致且不漏項：
+    /// 第一層標題含完整詞組；第二層創作者／主題／identifier 含完整詞組（排除第一層）；
+    /// 第三層其餘欄位（主要簡介）含完整詞組（排除前兩層條件）。
+    /// 總數為三層 numFound 之和，按全域 offset 逐層取切片。
+    private func tieredRelevanceSearch(query: String, kind: MediaKind, page: Int, rows: Int) async throws -> SearchPage {
+        let terms = searchTerms(query)
+        let mediaClause: String
+        switch kind {
+        case .all: mediaClause = "(mediatype:movies OR mediatype:audio)"
+        case .video: mediaClause = "mediatype:movies"
+        case .audio: mediaClause = "mediatype:audio"
+        }
+        func allTerms(_ fields: [String]) -> String {
+            terms.map { term in "(\(fieldClause(term: term, fields: fields)))" }.joined(separator: " AND ")
+        }
+        let titleCondition = allTerms(["title"])
+        let creatorCondition = allTerms(["creator", "subject", "identifier"])
+        let fullCondition = allTerms(["title", "creator", "subject", "description", "identifier"])
+        let tierQueries = [
+            "\(mediaClause) AND (\(titleCondition))",
+            "\(mediaClause) AND (\(creatorCondition)) AND NOT (\(titleCondition))",
+            "\(mediaClause) AND (\(fullCondition)) AND NOT (\(titleCondition)) AND NOT (\(creatorCondition))"
+        ]
+
+        var totals: [Int] = []
+        for tierQuery in tierQueries {
+            totals.append(try await count(queryString: tierQuery))
+        }
+        let total = totals.reduce(0, +)
+        var offset = max(0, (page - 1) * rows)
+        var remaining = rows
+        var collected: [ArchiveItemSummary] = []
+        for (index, tierQuery) in tierQueries.enumerated() {
+            if remaining <= 0 { break }
+            let tierTotal = totals[index]
+            if offset >= tierTotal {
+                offset -= tierTotal
+                continue
+            }
+            // IA 以 page/rows 分頁；取覆蓋 offset 起 remaining 項的頁面再切片。
+            let tierPage = offset / rows + 1
+            let skip = offset % rows
+            let fetched = try await fetchPage(queryString: tierQuery, sortValue: nil, page: tierPage, rows: rows)
+            var slice = Array(fetched.items.dropFirst(min(skip, fetched.items.count)))
+            if slice.count < remaining, fetched.hasMore {
+                let next = try await fetchPage(queryString: tierQuery, sortValue: nil, page: tierPage + 1, rows: rows)
+                slice.append(contentsOf: next.items)
+            }
+            collected.append(contentsOf: slice.prefix(remaining))
+            remaining -= min(remaining, slice.count)
+            offset = 0
+        }
+        // 標題與搜尋字完全相同者排最前（只調整本頁內次序，不影響分頁歸屬）。
+        let exactFirst = collected.enumerated().sorted { lhs, rhs in
+            let lhsExact = lhs.element.title.caseInsensitiveCompare(query) == .orderedSame
+            let rhsExact = rhs.element.title.caseInsensitiveCompare(query) == .orderedSame
+            if lhsExact != rhsExact { return lhsExact }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+        return SearchPage(items: exactFirst, total: total, page: page, hasMore: page * rows < total)
     }
 
     func itemDetail(identifier: String) async throws -> ArchiveItemDetail {
@@ -93,6 +181,29 @@ final class ArchiveAPI {
         return object
     }
 
+    private func searchTerms(_ query: String) -> [String] {
+        // 以空白分隔多個關鍵字，每個關鍵字以完整詞組搜尋，關鍵字之間為 AND。
+        let terms = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        return terms.isEmpty ? [query] : terms
+    }
+
+    private func fieldClause(term: String, fields: [String]) -> String {
+        // 必須加引號作詞組查詢；不加引號時 IA 會把中文拆成單字 OR，
+        // 任何一字命中即回傳，造成大量無關結果（run #6「九巴」251 項的根源）。
+        // 繁簡變體只作完整詞組變體，絕不拆單字。
+        let variants = ChineseVariantExpander.variants(of: term)
+        var clauses: [String] = []
+        for variant in variants {
+            let escaped = variant
+                .replacingOccurrences(of: "\", with: "\\")
+                .replacingOccurrences(of: "\"", with: "\\"")
+            for field in fields {
+                clauses.append("\(field):\"\(escaped)\"")
+            }
+        }
+        return clauses.joined(separator: " OR ")
+    }
+
     private func buildQuery(query: String, kind: MediaKind) -> String {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let mediaClause: String
@@ -102,15 +213,13 @@ final class ArchiveAPI {
         case .audio: mediaClause = "mediatype:audio"
         }
         guard !trimmed.isEmpty else { return mediaClause }
-        // 繁簡查詢擴展：同時搜尋原文、繁體轉簡體及簡體轉繁體的常見字形。
-        // 這不是完整的中文智能搜尋，只避免因繁簡字形不同而完全找不到結果。
-        let variants = ChineseVariantExpander.variants(of: trimmed)
-        let clauses = variants.map { variant -> String in
-            let escaped = variant.replacingOccurrences(of: "\"", with: "\\\"")
-            return "(title:(\(escaped)) OR creator:(\(escaped)) OR description:(\(escaped)) OR subject:(\(escaped)) OR identifier:(\(escaped)))"
-        }
-        return "\(mediaClause) AND (\(clauses.joined(separator: " OR ")))"
+        let fields = ["title", "creator", "subject", "description", "identifier"]
+        let condition = searchTerms(trimmed)
+            .map { term in "(\(fieldClause(term: term, fields: fields)))" }
+            .joined(separator: " AND ")
+        return "\(mediaClause) AND (\(condition))"
     }
+
 
     private func parseSummary(_ doc: [String: Any]) -> ArchiveItemSummary? {
         guard let identifier = stringValue(doc["identifier"]) else { return nil }

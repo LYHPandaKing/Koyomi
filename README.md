@@ -51,3 +51,10 @@ Koyomi 是為 iPhone 及 iPad 而設的 Internet Archive 影片與音樂 app。�
 ## 授權
 
 Koyomi 使用 KSPlayer 2.3.4 及 FFmpegKit 6.1.3。KSPlayer 免費版採用 GPL-3.0；本項目源碼公開，並應按 GPL-3.0 條款分發。第三方授權及樣本來源見 `NOTICE.md`。
+
+
+## 搜尋與連結（build 4）
+
+- 中文關鍵字以完整詞組查詢（引號詞組），繁簡變體只作完整詞組變體，不拆單字。
+- 相關程度分三層：標題含完整詞組、創作者／主題／identifier 含完整詞組、其餘欄位含完整詞組，逐層分頁，總數為三層之和。
+- 搜尋欄貼上 archive.org 項目、檔案、集合、上載者或搜尋連結，會在 app 內原生開啟，不彈出網站。

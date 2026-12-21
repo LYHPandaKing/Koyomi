@@ -28,7 +28,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.koyomi.app
         PRODUCT_NAME: Koyomi
         MARKETING_VERSION: 0.2.0
-        CURRENT_PROJECT_VERSION: 3
+        CURRENT_PROJECT_VERSION: 4
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
@@ -44,6 +44,9 @@ targets:
       path: Koyomi/Info.plist
       properties:
         CFBundleDisplayName: Koyomi
+        CFBundleDevelopmentRegion: zh-HK
+        CFBundleLocalizations:
+          - zh-HK
         CFBundleName: Koyomi
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
