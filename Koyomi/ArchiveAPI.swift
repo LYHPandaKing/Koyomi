@@ -195,8 +195,8 @@ final class ArchiveAPI {
         var clauses: [String] = []
         for variant in variants {
             let escaped = variant
-                .replacingOccurrences(of: "\", with: "\\")
-                .replacingOccurrences(of: "\"", with: "\\"")
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
             for field in fields {
                 clauses.append("\(field):\"\(escaped)\"")
             }
