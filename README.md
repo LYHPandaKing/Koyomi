@@ -20,7 +20,7 @@ Koyomi 是為 iPhone 及 iPad 而設的 Internet Archive 影片與音樂 app。�
 
 ## 圖標
 
-日式 minimalist 圖標以和紙、靛藍月相、細曆線及朱紅印記組成。正方形 iPhone／iPad 圖標已入 asset catalog；tvOS layered icon 及 Top Shelf 橫向資產已預備於 `BrandAssets/tvOS/`，說明見 `BrandAssets/README.md`。
+日式 minimalist 圖標（C2 月加朱點）以深靛藍底、和紙色大月牙及右下朱紅圓點組成，不加曆線、印記或文字。正方形 iPhone／iPad 圖標已入 asset catalog；tvOS layered icon 及 Top Shelf 橫向資產已預備於 `BrandAssets/tvOS/`，說明見 `BrandAssets/README.md`。
 
 ![Koyomi 正方形圖標](docs/assets/koyomi-icon-square.png)
 

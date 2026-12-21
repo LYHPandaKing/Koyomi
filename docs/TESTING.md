@@ -5,7 +5,7 @@
 ## 安裝及介面
 
 1. 下載 GitHub Actions artifact `Koyomi-unsigned-ipa`，解壓取得 `Koyomi-unsigned.ipa`。
-2. 簽名安裝，確認版本顯示 0.2.0（2）。
+2. 簽名安裝，確認版本顯示 0.2.0（3）。
 3. iPhone 檢查底部五個分頁及迷你播放器；iPad 檢查側欄及大畫面播放器。
 4. 切換深色／淺色模式，檢查文字及按鈕是否清晰。
 

@@ -1,6 +1,6 @@
 # Koyomi 圖標資產
 
-設計語言：和紙底、靛藍月相、細曆線、朱紅印記。呼應 Koyomi（曆）的歲月與日子意象，保持 minimalist、留白及小尺寸可辨認；不使用 Internet Archive 官方 logo。
+設計語言（C2 月加朱點，Lo 於 2026-12-21 選定）：深靛藍底 `#1F2A44`、和紙色 `#F7F3EB` 大月牙、右下朱紅 `#C43E2D` 圓點。保持 minimalist 日式、留白及小尺寸可辨認；不加曆線、朱印、文字或其他符號，不使用 Internet Archive 官方 logo。橫向構圖置中縮放，不拉伸月牙。
 
 ## 已入 iPhone／iPad IPA
 

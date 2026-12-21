@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <rect width="1024" height="1024" fill="#f4efe6"/>
-  <circle cx="455" cy="405" r="301" fill="none" stroke="#1f3a5f" stroke-opacity=".45" stroke-width="7"/>
-  <circle cx="455" cy="405" r="255" fill="#1f3a5f"/>
-  <ellipse cx="596" cy="405" rx="186" ry="235" fill="#f4efe6"/>
-  <g stroke="#1f3a5f" stroke-opacity=".58" stroke-width="5">
-    <path d="M205 735h500M205 793h500M205 851h500"/>
-  </g>
-  <rect x="735" y="735" width="118" height="118" rx="14" fill="#be3a2b"/>
-  <rect x="768" y="763" width="52" height="62" rx="6" fill="none" stroke="#faf7f0" stroke-width="9"/><path d="M768 794h52" stroke="#faf7f0" stroke-width="8"/>
+  <!-- Koyomi C2: indigo ground, washi crescent, vermilion dot. -->
+  <rect width="1024" height="1024" fill="#1F2A44"/>
+  <mask id="crescent">
+    <rect width="1024" height="1024" fill="black"/>
+    <circle cx="512" cy="512" r="300" fill="white"/>
+    <ellipse cx="662" cy="458" rx="255" ry="300" fill="black"/>
+  </mask>
+  <rect width="1024" height="1024" fill="#F7F3EB" mask="url(#crescent)"/>
+  <circle cx="712" cy="712" r="40" fill="#C43E2D"/>
 </svg>
