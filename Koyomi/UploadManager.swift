@@ -157,7 +157,8 @@ final class UploadManager: NSObject, ObservableObject {
         var components = URLComponents()
         components.scheme = "https"
         components.host = "s3.us.archive.org"
-        components.percentEncodedPath = "/\(identifier)/\(draft.fileName.addingPercentEncoding(withAllowedCharacters: CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: \"#?/\"))) ?? draft.fileName)"
+        let encodedFileName = draft.fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? draft.fileName
+        components.percentEncodedPath = "/\(identifier)/\(encodedFileName)"
         guard let url = components.url else {
             state = .failed("上載網址無效。")
             return

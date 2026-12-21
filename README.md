@@ -17,6 +17,14 @@ Koyomi 是為 iPhone 及 iPad 而設的 Internet Archive 影片與音樂 app。�
 - iPhone 底部導覽及迷你播放器；iPad 側欄及大畫面播放器
 - 設定內保留 MP4／MKV／WebM／FLAC／OGG 開發測試樣本
 
+## 圖標
+
+日式 minimalist 圖標以和紙、靛藍月相、細曆線及朱紅印記組成。正方形 iPhone／iPad 圖標已入 asset catalog；tvOS layered icon 及 Top Shelf 橫向資產已預備於 `BrandAssets/tvOS/`，說明見 `BrandAssets/README.md`。
+
+![Koyomi 正方形圖標](docs/assets/koyomi-icon-square.png)
+
+![Koyomi 橫向圖標](docs/assets/koyomi-icon-wide.png)
+
 ## 尚未實現
 
 以下功能屬於後續階段，0.2.0 沒有假按鈕或 stub：

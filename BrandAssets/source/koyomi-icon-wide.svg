@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 720">
+  <rect width="1920" height="720" fill="#f4efe6"/>
+  <circle cx="576" cy="331" r="255" fill="none" stroke="#1f3a5f" stroke-opacity=".45" stroke-width="6"/>
+  <circle cx="576" cy="331" r="216" fill="#1f3a5f"/>
+  <ellipse cx="695" cy="331" rx="158" ry="199" fill="#f4efe6"/>
+  <g stroke="#1f3a5f" stroke-opacity=".58" stroke-width="4"><path d="M307 562h653M307 616h653"/></g>
+  <text x="1056" y="285" font-family="Georgia, serif" font-size="144" fill="#262a30">Koyomi</text>
+  <text x="1066" y="405" font-family="Helvetica, Arial, sans-serif" font-size="40" letter-spacing="8" fill="#1f3a5f">INTERNET ARCHIVE</text>
+  <rect x="1651" y="504" width="115" height="115" rx="14" fill="#be3a2b"/>
+  <rect x="1683" y="531" width="52" height="62" rx="6" fill="none" stroke="#faf7f0" stroke-width="9"/><path d="M1683 562h52" stroke="#faf7f0" stroke-width="8"/>
+</svg>

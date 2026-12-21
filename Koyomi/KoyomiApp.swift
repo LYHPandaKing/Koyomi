@@ -87,9 +87,11 @@ struct RootView: View {
     private var mainContent: some View {
         if horizontalSizeClass == .regular {
             NavigationSplitView {
-                List(RootSection.allCases, selection: $selection) { section in
-                    Label(section.rawValue, systemImage: section.symbol)
-                        .tag(section)
+                List(selection: $selection) {
+                    ForEach(RootSection.allCases) { section in
+                        Label(section.rawValue, systemImage: section.symbol)
+                            .tag(section)
+                    }
                 }
                 .navigationTitle("Koyomi")
             } detail: {

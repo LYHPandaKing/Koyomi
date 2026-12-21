@@ -303,50 +303,58 @@ struct QueueView: View {
         NavigationStack {
             List {
                 ForEach(Array(player.queue.enumerated()), id: \.element.id) { index, track in
-                    HStack(spacing: 12) {
-                        CoverImage(url: track.coverURL, size: 44)
-                        VStack(alignment: .leading) {
-                            Text(track.title).lineLimit(1)
-                            Text(track.creator ?? track.itemTitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Spacer()
-                        if index == player.currentIndex {
-                            Image(systemName: player.isPlaying ? "speaker.wave.2.fill" : "pause.circle.fill")
-                                .foregroundStyle(.accentColor)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        player.play(tracks: player.queue, startIndex: index)
-                        dismiss()
-                    }
+                    queueRow(index: index, track: track)
                 }
-                .onDelete { offsets in
-                    var queue = player.queue
-                    let currentID = player.currentTrack?.id
-                    queue.remove(atOffsets: offsets)
-                    if queue.isEmpty {
-                        player.stopAndClear()
-                    } else if let currentID, let index = queue.firstIndex(where: { $0.id == currentID }) {
-                        player.queue = queue
-                        player.currentIndex = index
-                    } else {
-                        player.play(tracks: queue, startIndex: min(player.currentIndex, queue.count - 1))
-                    }
-                }
-                .onMove { offsets, destination in
-                    let currentID = player.currentTrack?.id
-                    player.queue.move(fromOffsets: offsets, toOffset: destination)
-                    if let currentID, let index = player.queue.firstIndex(where: { $0.id == currentID }) {
-                        player.currentIndex = index
-                    }
-                }
+                .onDelete(perform: deleteTracks)
+                .onMove(perform: moveTracks)
             }
             .navigationTitle("播放隊列")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } }
                 ToolbarItem(placement: .topBarTrailing) { EditButton() }
             }
+        }
+    }
+
+    private func queueRow(index: Int, track: PlayableTrack) -> some View {
+        HStack(spacing: 12) {
+            CoverImage(url: track.coverURL, size: 44)
+            VStack(alignment: .leading) {
+                Text(track.title).lineLimit(1)
+                Text(track.creator ?? track.itemTitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+            if index == player.currentIndex {
+                Image(systemName: player.isPlaying ? "speaker.wave.2.fill" : "pause.circle.fill")
+                    .foregroundStyle(.accentColor)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            player.play(tracks: player.queue, startIndex: index)
+            dismiss()
+        }
+    }
+
+    private func deleteTracks(at offsets: IndexSet) {
+        var queue = player.queue
+        let currentID = player.currentTrack?.id
+        queue.remove(atOffsets: offsets)
+        if queue.isEmpty {
+            player.stopAndClear()
+        } else if let currentID, let index = queue.firstIndex(where: { $0.id == currentID }) {
+            player.queue = queue
+            player.currentIndex = index
+        } else {
+            player.play(tracks: queue, startIndex: min(player.currentIndex, queue.count - 1))
+        }
+    }
+
+    private func moveTracks(from offsets: IndexSet, to destination: Int) {
+        let currentID = player.currentTrack?.id
+        player.queue.move(fromOffsets: offsets, toOffset: destination)
+        if let currentID, let index = player.queue.firstIndex(where: { $0.id == currentID }) {
+            player.currentIndex = index
         }
     }
 }
