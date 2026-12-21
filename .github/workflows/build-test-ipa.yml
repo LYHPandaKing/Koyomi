@@ -1,0 +1,108 @@
+name: Build Koyomi test IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: koyomi-test-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          test -d Koyomi.xcodeproj
+
+      - name: Resolve Swift packages
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project Koyomi.xcodeproj \
+            -scheme Koyomi \
+            -derivedDataPath DerivedData
+
+      - name: Archive unsigned app
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project Koyomi.xcodeproj \
+            -scheme Koyomi \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/Koyomi.xcarchive \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package and verify IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Koyomi.xcarchive/Products/Applications/Koyomi.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_PATH/Info.plist"
+          file "$APP_PATH/Koyomi"
+          lipo -info "$APP_PATH/Koyomi"
+
+          # Some FFmpegKit builds contain an underscore in an embedded
+          # framework bundle identifier. Normalise it before packaging so
+          # downstream signing tools do not reject the bundle.
+          if [ -d "$APP_PATH/Frameworks" ]; then
+            find "$APP_PATH/Frameworks" -name Info.plist -print0 | while IFS= read -r -d '' plist; do
+              bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null || true)"
+              if [ -n "$bundle_id" ]; then
+                fixed_id="$(printf '%s' "$bundle_id" | tr '_' '-')"
+                if [ "$bundle_id" != "$fixed_id" ]; then
+                  echo "Fixing framework bundle identifier: $bundle_id -> $fixed_id"
+                  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $fixed_id" "$plist"
+                fi
+              fi
+            done
+            find "$APP_PATH/Frameworks" -type d -name _CodeSignature -prune -exec rm -rf {} +
+          fi
+          rm -rf "$APP_PATH/_CodeSignature"
+
+          rm -rf build/Payload build/Koyomi-test-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          (cd build && zip -qry Koyomi-test-unsigned.ipa Payload)
+          test -s build/Koyomi-test-unsigned.ipa
+          unzip -tq build/Koyomi-test-unsigned.ipa
+          shasum -a 256 build/Koyomi-test-unsigned.ipa | tee build/Koyomi-test-unsigned.ipa.sha256
+          ls -lh build/Koyomi-test-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Koyomi-test-unsigned-ipa
+          path: |
+            build/Koyomi-test-unsigned.ipa
+            build/Koyomi-test-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
