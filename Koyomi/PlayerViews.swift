@@ -221,7 +221,7 @@ struct PlayerOSDView: View {
                     batteryView
                 }
             }
-            .font(.system(size: 10, weight: .medium).monospacedDigit())
+            .font(.system(size: 11, weight: .semibold).monospacedDigit())
             .foregroundStyle(.white)
         }
         .allowsHitTesting(false)
@@ -230,9 +230,13 @@ struct PlayerOSDView: View {
 
     private func osdCapsule<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         HStack(spacing: 6) { content() }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Color.black.opacity(0.38), in: Capsule())
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.ultraThinMaterial, in: Capsule())
+            .background(Color.black.opacity(0.45), in: Capsule())
+            .overlay { Capsule().strokeBorder(.white.opacity(0.2), lineWidth: 1) }
+            .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
+            .environment(\.colorScheme, .dark)
     }
 
     private var clockText: String {
@@ -326,11 +330,13 @@ struct MiniPlayerView: View {
 struct ExpandedPlayerView: View {
     @EnvironmentObject private var player: PlayerController
     @EnvironmentObject private var library: LibraryStore
+    var safeInsets: EdgeInsets = EdgeInsets()
     @State private var seekValue: Double = 0
     @State private var isSeeking = false
     @State private var showOutput = false
     @State private var showQueue = false
     @State private var hideTask: Task<Void, Never>?
+    @State private var lastLandscape = false
 
     var body: some View {
         GeometryReader { geometry in
@@ -340,13 +346,16 @@ struct ExpandedPlayerView: View {
                     if isLandscape && track.isVideo {
                         landscapeLayout(track)
                     } else {
-                        portraitLayout(track)
+                        portraitLayout(track, size: geometry.size)
                     }
                     if library.settings.playerOSDEnabled {
                         PlayerOSDView()
-                            .padding(.horizontal, 14)
-                            .padding(.top, isLandscape && track.isVideo ? 10 : 6)
+                            .padding(.horizontal, isLandscape ? max(16, safeInsets.leading + 8) : 12)
+                            .padding(.top, isLandscape && track.isVideo ? 10 : 64)
                     }
+                }
+                .onChange(of: geometry.size) { _, newSize in
+                    handleSizeChange(newSize, track: track)
                 }
             }
         }
@@ -357,6 +366,53 @@ struct ExpandedPlayerView: View {
         .onChange(of: player.isPlaying) { _, _ in scheduleAutoHide() }
         .onChange(of: showQueue) { _, _ in scheduleAutoHide() }
         .onChange(of: showOutput) { _, _ in scheduleAutoHide() }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.userDidTakeScreenshotNotification)) { _ in
+            // 截圖不可改變方向／全螢幕狀態：裝置仍橫置時重新要求橫向，
+            // 播放位置與狀態完全不動。
+            guard player.isExpanded, player.currentTrack?.isVideo == true,
+                  player.isLandscapeFullscreen || lastLandscape,
+                  UIDevice.current.orientation.isLandscape else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                if player.isExpanded, UIDevice.current.orientation.isLandscape {
+                    requestOrientations(.landscape)
+                }
+            }
+        }
+    }
+
+    /// 方向處理：全螢幕鎖定橫向期間，介面被系統 overlay（截圖預覽等）
+    /// 暫時壓回直向而裝置仍橫置時，重新要求橫向；用戶真的旋轉裝置
+    /// 至直向則解除鎖定，跟隨系統旋轉。
+    private func handleSizeChange(_ size: CGSize, track: PlayableTrack) {
+        guard track.isVideo else { return }
+        if size.width > size.height {
+            lastLandscape = true
+            if player.isLandscapeFullscreen {
+                // 已到橫向後放寬方向遮罩，用戶旋轉裝置可自然退出；
+                // 截圖等 overlay 不會因此把介面轉回直向（裝置仍橫置）。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    if player.isLandscapeFullscreen, UIDevice.current.orientation.isLandscape {
+                        requestOrientations(.all)
+                    }
+                }
+            }
+        } else if player.isLandscapeFullscreen {
+            if UIDevice.current.orientation.isLandscape {
+                requestOrientations(.landscape)
+            } else {
+                player.isLandscapeFullscreen = false
+                lastLandscape = false
+            }
+        } else {
+            lastLandscape = false
+        }
+    }
+
+    private func requestOrientations(_ mask: UIInterfaceOrientationMask) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
     }
 
     /// 播放中約 3 秒無操作自動隱藏控制；暫停／緩衝／開選單時保留。
@@ -384,112 +440,171 @@ struct ExpandedPlayerView: View {
         scheduleAutoHide()
     }
 
-    // MARK: - 直向
+    // MARK: - 直向（影片置頂全闊、玻璃控制卡錨定底部）
 
-    private func portraitLayout(_ track: PlayableTrack) -> some View {
-        ZStack {
-            // 影片直向用黑底，控制隱藏時畫面仍然乾淨，不透出底層內容。
-            (track.isVideo ? Color.black : Color(.systemBackground)).ignoresSafeArea()
-            portraitContent(track)
-                .opacity(player.controlsVisible || !track.isVideo ? 1 : 0)
-                .animation(.easeInOut(duration: 0.3), value: player.controlsVisible)
+    private func portraitLayout(_ track: PlayableTrack, size: CGSize) -> some View {
+        let videoWidth = min(size.width, 900)
+        return ZStack {
+            blurredBackdrop(track)
+            VStack(spacing: 0) {
+                topBar(track)
+                    .frame(height: 56)
+                    .padding(.horizontal, 16)
+                // 影片畫面由 RootView 的 PlayerSurfaceView 覆蓋在此位置
+                // （全闊、y = 56），此處只留空位對齊。
+                Color.clear
+                    .frame(width: videoWidth, height: videoWidth * 9 / 16)
+                Spacer(minLength: 10)
+                controlCard(track)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
+            }
+            .frame(maxWidth: 960)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .opacity(player.controlsVisible ? 1 : 0)
+            .allowsHitTesting(player.controlsVisible)
+            .animation(.easeInOut(duration: 0.3), value: player.controlsVisible)
         }
-        .foregroundStyle(track.isVideo ? Color.white : Color.primary)
-        .tint(track.isVideo ? .white : .accentColor)
+        .simultaneousGesture(TapGesture().onEnded {
+            if !player.controlsVisible { pokeControls() }
+        })
+        .foregroundStyle(.white)
+        .tint(.white)
+        .environment(\.colorScheme, .dark)
     }
 
-    private func portraitContent(_ track: PlayableTrack) -> some View {
-        VStack(spacing: 14) {
-            topBar(track, onVideo: track.isVideo)
-            Color.clear
-                .frame(maxWidth: 900)
-                .aspectRatio(16 / 9, contentMode: .fit)
-            VStack(spacing: 4) {
-                Text(track.title).font(.title3.bold()).multilineTextAlignment(.center).lineLimit(2)
-                Text(track.creator ?? track.itemTitle)
-                    .foregroundStyle(track.isVideo ? Color.white.opacity(0.7) : Color.secondary)
+    private func blurredBackdrop(_ track: PlayableTrack) -> some View {
+        ZStack {
+            Color.black
+            CoverImage(url: track.coverURL,
+                       fallbackURL: URL(string: "https://archive.org/services/img/\(track.identifier)"),
+                       size: 700)
+                .blur(radius: 70)
+                .opacity(0.55)
+            LinearGradient(colors: [.black.opacity(0.35), .black.opacity(0.78)],
+                           startPoint: .top, endPoint: .bottom)
+        }
+        .ignoresSafeArea()
+        .clipped()
+        .allowsHitTesting(false)
+    }
+
+    private func controlCard(_ track: PlayableTrack) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(track.title)
+                    .font(.title2.bold())
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text([track.itemTitle, track.creator].compactMap { $0 }
+                    .filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.68))
                     .lineLimit(1)
                 errorBanner
             }
-            seekBar(onVideo: track.isVideo)
-            mainControls(onVideo: track.isVideo)
-            secondaryControls(track, onVideo: track.isVideo)
-            Spacer(minLength: 0)
+            seekBar
+            mainControls
+                .frame(maxWidth: .infinity)
+            secondaryControls(track)
         }
-        .padding()
-        .padding(.top, library.settings.playerOSDEnabled ? 18 : 0)
-        .frame(maxWidth: 960)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .padding(18)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28))
+        .background(Color.black.opacity(0.34), in: RoundedRectangle(cornerRadius: 28))
+        .overlay {
+            RoundedRectangle(cornerRadius: 28)
+                .strokeBorder(.white.opacity(0.16), lineWidth: 1)
+        }
+        .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
     }
 
-    // MARK: - 橫向全屏（影片，玻璃膠囊控制）
+    // MARK: - 橫向全屏（真貼邊、玻璃膠囊控制）
 
     private func landscapeLayout(_ track: PlayableTrack) -> some View {
         ZStack {
-            LinearGradient(colors: [.black.opacity(0.45), .clear, .clear, .black.opacity(0.55)],
+            Color.black.ignoresSafeArea()
+            LinearGradient(colors: [.black.opacity(0.5), .clear, .clear, .black.opacity(0.6)],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
                 .opacity(player.controlsVisible ? 1 : 0)
-            VStack {
-                topBar(track, onVideo: true)
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    topBar(track)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(track.title).font(.headline).lineLimit(1)
+                        Text(track.itemTitle).font(.caption)
+                            .foregroundStyle(.white.opacity(0.72)).lineLimit(1)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .background(Color.black.opacity(0.3), in: Capsule())
+                    .overlay { Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1) }
+                    Spacer()
+                    errorBanner
+                }
+                .padding(.top, library.settings.playerOSDEnabled ? 38 : 8)
                 Spacer()
-                VStack(spacing: 12) {
-                    HStack(alignment: .bottom) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(track.title).font(.headline).lineLimit(1)
-                            Text(track.itemTitle).font(.caption).foregroundStyle(.white.opacity(0.75)).lineLimit(1)
-                        }
-                        Spacer()
-                        errorBanner
-                    }
-                    seekBar(onVideo: true)
-                    HStack {
-                        mainControls(onVideo: true)
-                        Spacer()
-                        secondaryControls(track, onVideo: true)
-                    }
+                mainControls
+                Spacer()
+                VStack(spacing: 10) {
+                    seekBar
+                    secondaryControls(track)
                 }
                 .padding(.horizontal, 18)
-                .padding(.vertical, 14)
+                .padding(.vertical, 12)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
-                .environment(\.colorScheme, .dark)
+                .background(Color.black.opacity(0.34), in: RoundedRectangle(cornerRadius: 24))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 24)
+                        .strokeBorder(.white.opacity(0.16), lineWidth: 1)
+                }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .padding(.top, library.settings.playerOSDEnabled ? 16 : 0)
+            .padding(.horizontal, max(20, safeInsets.leading + 10))
+            .padding(.bottom, max(12, safeInsets.bottom + 4))
             .opacity(player.controlsVisible ? 1 : 0)
+            .allowsHitTesting(player.controlsVisible)
             .animation(.easeInOut(duration: 0.3), value: player.controlsVisible)
         }
+        .simultaneousGesture(TapGesture().onEnded {
+            if !player.controlsVisible { pokeControls() }
+        })
         .foregroundStyle(.white)
         .tint(.white)
+        .environment(\.colorScheme, .dark)
     }
 
-    private func topBar(_ track: PlayableTrack, onVideo: Bool) -> some View {
-        HStack {
-            glassButton(onVideo: onVideo) { player.isExpanded = false } label: {
+    /// 頂部只留收起、收藏、全螢幕玻璃圓掣；引擎文字收進「更多」選單。
+    private func topBar(_ track: PlayableTrack) -> some View {
+        HStack(spacing: 10) {
+            glassButton {
+                player.isExpanded = false
+                if player.isLandscapeFullscreen {
+                    player.isLandscapeFullscreen = false
+                    requestOrientations(.all)
+                }
+            } label: {
                 Image(systemName: "chevron.down")
             }
             .accessibilityLabel("收起播放器")
             Spacer()
-            Text("\(player.engineName) · \(track.format ?? "")\(track.isDerivative ? " · 衍生版" : " · 原檔")")
-                .font(.caption2)
-                .foregroundStyle(onVideo ? Color.white.opacity(0.8) : Color.secondary)
-            Spacer()
-            glassButton(onVideo: onVideo) { library.toggleFavorite(track: track) } label: {
+            glassButton { library.toggleFavorite(track: track) } label: {
                 Image(systemName: library.isFavorite(trackID: track.id) ? "heart.fill" : "heart")
             }
             .accessibilityLabel("收藏目前檔案")
             if track.isVideo {
-                glassButton(onVideo: onVideo) { toggleOrientation() } label: {
-                    Image(systemName: onVideo ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                glassButton { toggleOrientation() } label: {
+                    Image(systemName: player.isLandscapeFullscreen
+                          ? "arrow.down.right.and.arrow.up.left"
+                          : "arrow.up.left.and.arrow.down.right")
                 }
-                .accessibilityLabel(onVideo ? "退出全屏" : "橫向全屏")
+                .accessibilityLabel(player.isLandscapeFullscreen ? "退出全屏" : "橫向全屏")
             }
         }
     }
 
-    private func glassButton<Label: View>(onVideo: Bool, action: @escaping () -> Void,
+    private func glassButton<Label: View>(action: @escaping () -> Void,
                                           @ViewBuilder label: () -> Label) -> some View {
         Button {
             pokeControls()
@@ -497,9 +612,11 @@ struct ExpandedPlayerView: View {
         } label: {
             label()
                 .font(.body.weight(.semibold))
+                .foregroundStyle(.white)
                 .frame(width: 40, height: 40)
                 .background(.ultraThinMaterial, in: Circle())
-                .environment(\.colorScheme, onVideo ? .dark : .light)
+                .background(Color.black.opacity(0.3), in: Circle())
+                .overlay { Circle().strokeBorder(.white.opacity(0.2), lineWidth: 1) }
         }
         .buttonStyle(.plain)
     }
@@ -516,93 +633,139 @@ struct ExpandedPlayerView: View {
     }
 
     private func toggleOrientation() {
-        guard let scene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene }).first else { return }
-        let isLandscape = scene.interfaceOrientation.isLandscape
-        let target: UIInterfaceOrientationMask = isLandscape ? .portrait : .landscape
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+        if player.isLandscapeFullscreen {
+            player.isLandscapeFullscreen = false
+            lastLandscape = false
+            requestOrientations(.portrait)
+        } else {
+            player.isLandscapeFullscreen = true
+            requestOrientations(.landscape)
+        }
         player.controlsVisible = true
     }
 
-    private func seekBar(onVideo: Bool) -> some View {
-        VStack(spacing: 4) {
-            Slider(
-                value: Binding(get: { isSeeking ? seekValue : player.currentTime }, set: { seekValue = $0 }),
-                in: 0...max(player.displayDuration, 1),
-                onEditingChanged: { editing in
-                    if editing {
-                        isSeeking = true
-                        seekValue = player.currentTime
-                        hideTask?.cancel()
-                    } else {
-                        player.seek(to: seekValue)
-                        isSeeking = false
-                        scheduleAutoHide()
-                    }
+    // MARK: - 幼身 scrubber（緩衝段淺色、細圓點、拖動放大）
+
+    private var seekBar: some View {
+        let duration = max(player.displayDuration, 1)
+        let current = isSeeking ? seekValue : player.currentTime
+        return VStack(spacing: 5) {
+            GeometryReader { geo in
+                let width = geo.size.width
+                let played = min(max(current / duration, 0), 1)
+                let buffered = min(max(player.playableTime / duration, 0), 1)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.22))
+                        .frame(height: isSeeking ? 6 : 4)
+                    Capsule().fill(.white.opacity(0.38))
+                        .frame(width: width * buffered, height: isSeeking ? 6 : 4)
+                    Capsule().fill(.white)
+                        .frame(width: width * played, height: isSeeking ? 6 : 4)
+                    Circle().fill(.white)
+                        .frame(width: isSeeking ? 18 : 12, height: isSeeking ? 18 : 12)
+                        .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
+                        .offset(x: min(max(width * played - (isSeeking ? 9 : 6), 0),
+                                       width - (isSeeking ? 18 : 12)))
                 }
-            )
-            .tint(onVideo ? .white : .accentColor)
-            .disabled(player.displayDuration <= 0)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            if !isSeeking {
+                                isSeeking = true
+                                hideTask?.cancel()
+                            }
+                            seekValue = min(max(Double(value.location.x / max(width, 1)) * duration, 0), duration)
+                        }
+                        .onEnded { _ in
+                            player.seek(to: seekValue)
+                            isSeeking = false
+                            scheduleAutoHide()
+                        }
+                )
+            }
+            .frame(height: 22)
+            .accessibilityElement()
             .accessibilityLabel("播放進度")
+            .accessibilityValue("\(Formatters.duration(current))，共 \(Formatters.duration(duration))")
+            .accessibilityAdjustableAction { direction in
+                player.skip(seconds: direction == .increment ? 15 : -15)
+            }
             HStack {
-                Text(Formatters.duration(isSeeking ? seekValue : player.currentTime))
+                Text(Formatters.duration(current))
                 Spacer()
-                // 緩衝文字只留一處。
                 if player.isBuffering {
-                    Text("正在緩衝")
-                } else if player.playableTime > 0 {
-                    Text("已緩衝至 \(Formatters.duration(player.playableTime))")
+                    Text("正在緩衝").foregroundStyle(.white.opacity(0.55))
                 }
                 Spacer()
                 Text(player.displayDuration > 0 ? Formatters.duration(player.displayDuration) : "--:--")
             }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(onVideo ? Color.white.opacity(0.85) : Color.secondary)
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.white.opacity(0.75))
         }
     }
 
-    private func mainControls(onVideo: Bool) -> some View {
-        HStack(spacing: onVideo ? 30 : 26) {
-            Button { pokeControls(); player.previous() } label: { Image(systemName: "backward.fill") }
-                .accessibilityLabel("上一首／集")
-            Button { pokeControls(); player.skip(seconds: -15) } label: { Image(systemName: "gobackward.15") }
-                .accessibilityLabel("後退 15 秒")
+    // MARK: - 中央控制分組玻璃膠囊
+
+    private var mainControls: some View {
+        HStack(spacing: 26) {
+            Button { pokeControls(); player.previous() } label: {
+                Image(systemName: "backward.fill").font(.title3)
+            }
+            .accessibilityLabel("上一首／集")
+            Button { pokeControls(); player.skip(seconds: -15) } label: {
+                Image(systemName: "gobackward.15").font(.title2)
+            }
+            .accessibilityLabel("後退 15 秒")
             Button { pokeControls(); player.togglePlayPause() } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: onVideo ? 40 : 44))
-                    .frame(width: 64, height: 64)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .environment(\.colorScheme, onVideo ? .dark : .light)
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .frame(width: 58, height: 58)
+                    .background(.white, in: Circle())
+                    .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
             }
             .accessibilityLabel(player.isPlaying ? "暫停" : "播放")
-            Button { pokeControls(); player.skip(seconds: 15) } label: { Image(systemName: "goforward.15") }
-                .accessibilityLabel("前進 15 秒")
-            Button { pokeControls(); player.next() } label: { Image(systemName: "forward.fill") }
-                .accessibilityLabel("下一首／集")
+            Button { pokeControls(); player.skip(seconds: 15) } label: {
+                Image(systemName: "goforward.15").font(.title2)
+            }
+            .accessibilityLabel("前進 15 秒")
+            Button { pokeControls(); player.next() } label: {
+                Image(systemName: "forward.fill").font(.title3)
+            }
+            .accessibilityLabel("下一首／集")
         }
-        .font(.title2)
+        .foregroundStyle(.white)
         .buttonStyle(.plain)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Color.black.opacity(0.3), in: Capsule())
+        .overlay { Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1) }
     }
 
-    /// 圖示控制：常用直接按，次要功能收進「更多」選單。
-    private func secondaryControls(_ track: PlayableTrack, onVideo: Bool) -> some View {
-        HStack(spacing: 20) {
-            Button { pokeControls(); showOutput = true } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: player.outputSymbol)
-                    Text(player.outputDescription).font(.caption).lineLimit(1)
-                }
+    // MARK: - 底部工具列玻璃膠囊（圖示加細標籤）
+
+    private func secondaryControls(_ track: PlayableTrack) -> some View {
+        HStack(spacing: 4) {
+            toolButton(symbol: player.outputSymbol, label: player.outputDescription) {
+                pokeControls(); showOutput = true
             }
             .accessibilityLabel("輸出裝置：\(player.outputDescription)")
-            Button { pokeControls(); player.setSubtitlesEnabled(!player.subtitlesEnabled) } label: {
-                Image(systemName: player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+            toolButton(symbol: player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble",
+                       label: "字幕") {
+                pokeControls(); player.setSubtitlesEnabled(!player.subtitlesEnabled)
             }
             .accessibilityLabel("字幕開關")
-            Button { pokeControls(); showQueue = true } label: {
-                Image(systemName: "list.bullet")
+            toolButton(symbol: "list.bullet", label: "隊列") {
+                pokeControls(); showQueue = true
             }
             .accessibilityLabel("播放隊列")
             Menu {
+                Section {
+                    Text("\(player.engineName) · \(track.format ?? "")\(track.isDerivative ? " · 衍生版" : " · 原檔")")
+                }
                 Button {
                     player.toggleShuffle()
                 } label: {
@@ -636,12 +799,30 @@ struct ExpandedPlayerView: View {
                     Label("子母畫面", systemImage: "rectangle.on.rectangle")
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
+                toolLabel(symbol: "ellipsis.circle", label: "更多")
             }
             .accessibilityLabel("更多")
         }
-        .font(.title3)
+        .foregroundStyle(.white)
         .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Color.black.opacity(0.3), in: Capsule())
+        .overlay { Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1) }
+    }
+
+    private func toolButton(symbol: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { toolLabel(symbol: symbol, label: label) }
+    }
+
+    private func toolLabel(symbol: String, label: String) -> some View {
+        VStack(spacing: 3) {
+            Image(systemName: symbol).font(.body)
+            Text(label).font(.caption2).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder

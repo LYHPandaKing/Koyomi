@@ -49,12 +49,13 @@ struct RootView: View {
 
     var body: some View {
         GeometryReader { geometry in
+            let insets = geometry.safeAreaInsets
+            let fullWidth = geometry.size.width + insets.leading + insets.trailing
+            let fullHeight = geometry.size.height + insets.top + insets.bottom
+            let landscapeSurface = isLandscapeSurface(geometry)
             ZStack(alignment: .topLeading) {
                 mainContent
                     .frame(width: geometry.size.width, height: geometry.size.height)
-                    // Apple Music 式佔位：mini player 用 safeAreaInset 佔位，
-                    // 所有分頁內容底部自動留空，捲到底最後一項完整可見可撳，
-                    // 不再浮層遮擋；鍵盤彈出時亦隨安全區上移。
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         if player.currentTrack != nil && !player.isExpanded {
                             MiniPlayerView()
@@ -65,10 +66,20 @@ struct RootView: View {
                     }
 
                 if player.isExpanded {
-                    ExpandedPlayerView()
-                        .frame(width: geometry.size.width, height: geometry.size.height)
+                    // 全黑底填滿包括安全區，橫向全屏絕不露出白邊／白塊。
+                    if player.currentTrack?.isVideo == true {
+                        Color.black
+                            .frame(width: fullWidth, height: fullHeight)
+                            .offset(x: -insets.leading, y: -insets.top)
+                            .zIndex(1)
+                    }
+                    ExpandedPlayerView(safeInsets: insets)
+                        .frame(width: landscapeSurface ? fullWidth : geometry.size.width,
+                               height: landscapeSurface ? fullHeight : geometry.size.height)
+                        .offset(x: landscapeSurface ? -insets.leading : 0,
+                                y: landscapeSurface ? -insets.top : 0)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
-                        .zIndex(geometry.size.width > geometry.size.height ? 4 : 2)
+                        .zIndex(2)
                 }
 
                 if player.currentTrack != nil {
@@ -79,10 +90,8 @@ struct RootView: View {
                         .allowsHitTesting(player.isExpanded)
                         .animation(.easeInOut(duration: 0.25), value: player.isExpanded)
                 }
-
             }
-            // 橫向影片全屏貼邊，不被安全區縮成置中細窗。
-            .ignoresSafeArea(edges: geometry.size.width > geometry.size.height && isLandscapeVideo ? .all : [])
+            .statusBarHidden(player.isExpanded && (player.currentTrack?.isVideo ?? false))
         }
     }
 
@@ -127,29 +136,46 @@ struct RootView: View {
         player.isExpanded && (player.currentTrack?.isVideo ?? false)
     }
 
+    /// 橫向全屏（包括截圖等 overlay 暫時壓回直向、但鎖定仍在時）：
+    /// 畫面以全螢幕尺寸貼邊，連安全區一併填滿。
+    private func isLandscapeSurface(_ geometry: GeometryProxy) -> Bool {
+        isLandscapeVideo && (geometry.size.width > geometry.size.height
+                             || player.isLandscapeFullscreen)
+    }
+
+    private func fullSize(_ geometry: GeometryProxy) -> CGSize {
+        let insets = geometry.safeAreaInsets
+        let width = geometry.size.width + insets.leading + insets.trailing
+        let height = geometry.size.height + insets.top + insets.bottom
+        // 鎖定橫向但介面暫時直向時，仍以橫向全螢幕尺寸置中顯示。
+        if isLandscapeSurface(geometry) {
+            return CGSize(width: max(width, height), height: min(width, height))
+        }
+        return CGSize(width: width, height: height)
+    }
+
     private func surfaceWidth(_ geometry: GeometryProxy) -> CGFloat {
         if player.isExpanded {
-            if geometry.size.width > geometry.size.height && isLandscapeVideo {
-                return geometry.size.width
-            }
-            return min(geometry.size.width - 32, 900)
+            if isLandscapeSurface(geometry) { return fullSize(geometry).width }
+            // 直向影片全闊置頂（iPad 上限 900 置中）。
+            return min(geometry.size.width, 900)
         }
         return 84
     }
 
     private func surfaceHeight(_ geometry: GeometryProxy) -> CGFloat {
         if player.isExpanded {
-            if geometry.size.width > geometry.size.height && isLandscapeVideo {
-                return geometry.size.height
-            }
-            return min(surfaceWidth(geometry) * 9 / 16, geometry.size.height * 0.42)
+            if isLandscapeSurface(geometry) { return fullSize(geometry).height }
+            return surfaceWidth(geometry) * 9 / 16
         }
         return 48
     }
 
     private func surfaceX(_ geometry: GeometryProxy) -> CGFloat {
         if player.isExpanded {
-            if geometry.size.width > geometry.size.height && isLandscapeVideo { return 0 }
+            if isLandscapeSurface(geometry) {
+                return (geometry.size.width - surfaceWidth(geometry)) / 2
+            }
             return (geometry.size.width - surfaceWidth(geometry)) / 2
         }
         return 24
@@ -157,8 +183,11 @@ struct RootView: View {
 
     private func surfaceY(_ geometry: GeometryProxy) -> CGFloat {
         if player.isExpanded {
-            if geometry.size.width > geometry.size.height && isLandscapeVideo { return 0 }
-            return geometry.safeAreaInsets.top + 64
+            if isLandscapeSurface(geometry) {
+                return (geometry.size.height - surfaceHeight(geometry)) / 2
+            }
+            // 與直向版面頂部工具列（56 高）下方影片區對齊。
+            return 56
         }
         let bottomPadding: CGFloat = horizontalSizeClass == .regular ? 24 : 65
         return geometry.size.height - bottomPadding - surfaceHeight(geometry)

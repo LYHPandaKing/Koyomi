@@ -57,6 +57,8 @@ final class PlayerController: ObservableObject {
     @Published var outputDescription = "iPhone 喇叭"
     @Published var outputSymbol = "iphone"
     @Published var isExpanded = false
+    /// 橫向全螢幕鎖定（用戶按全屏掣進入；截圖／系統 overlay 不可解除）。
+    @Published var isLandscapeFullscreen = false
     @Published var sourceURL: URL?
     @Published var options: KoyomiOptions?
     /// 控制介面顯示（自動隱藏由 ExpandedPlayerView 管理計時）。
