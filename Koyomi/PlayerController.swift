@@ -55,9 +55,7 @@ final class PlayerController: ObservableObject {
     @Published var currentIndex: Int = -1
     @Published var isPlaying = false
     @Published var isBuffering = false
-    @Published var currentTime: TimeInterval = 0
     @Published var duration: TimeInterval = 0
-    @Published var playableTime: TimeInterval = 0
     @Published var engineName = "尚未建立"
     @Published var stateText = "未播放"
     @Published var errorText: String?
