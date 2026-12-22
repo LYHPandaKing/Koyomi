@@ -208,8 +208,8 @@ struct RootView: View {
             if isLandscapeSurface(geometry) {
                 return (geometry.size.height - surfaceHeight(geometry)) / 2
             }
-            // 與直向版面頂部工具列（56 高）下方影片區對齊。
-            return 56
+            // 直向影片置中全闊，頂底控制貼安全區。
+            return (geometry.size.height - surfaceHeight(geometry)) / 2
         }
         // 與 mini 卡同一錨點：卡內左側縮圖位置（卡 padding 12、垂直置中）。
         return miniPlayerY(geometry) + (64 - surfaceHeight(geometry)) / 2

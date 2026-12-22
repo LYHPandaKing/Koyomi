@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import KSPlayer
 import MediaPlayer
+import Photos
 import SwiftUI
 import UIKit
 
@@ -69,6 +70,8 @@ final class PlayerController: ObservableObject {
     @Published var isExpanded = false
     /// 橫向全螢幕鎖定（用戶按全屏掣進入；截圖／系統 overlay 不可解除）。
     @Published var isLandscapeFullscreen = false
+    /// 控制鎖定：隱藏控制並停用手勢防誤觸，只留解鎖掣。
+    @Published var controlsLocked = false
     @Published var sourceURL: URL?
     @Published var options: KoyomiOptions?
     /// 控制介面顯示（自動隱藏由 ExpandedPlayerView 管理計時）。
@@ -337,6 +340,38 @@ final class PlayerController: ObservableObject {
         guard let layer = coordinator.playerLayer, layer.isPipActive else { return }
         layer.isPipActive = false
         isExpanded = true
+    }
+
+    /// 截取當前幀存入相簿（需相簿加入權限；失敗以 HUD 說明，不假裝成功）。
+    func captureScreenshot() {
+        guard let url = sourceURL, currentTrack?.isVideo == true else {
+            showHUD(symbol: "camera", text: "未能截圖")
+            return
+        }
+        let time = currentTime
+        Task {
+            let asset = AVURLAsset(url: url)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
+            do {
+                let cgImage = try await generator.image(
+                    at: CMTime(seconds: time, preferredTimescale: 600)).image
+                let image = UIImage(cgImage: cgImage)
+                let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                guard status == .authorized || status == .limited else {
+                    showHUD(symbol: "camera", text: "未獲相簿權限")
+                    return
+                }
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetCreationRequest.creationRequestForAsset(from: image)
+                }
+                showHUD(symbol: "camera.fill", text: "已存入相簿")
+            } catch {
+                showHUD(symbol: "camera", text: "截圖失敗")
+            }
+        }
     }
 
     func togglePictureInPicture() {

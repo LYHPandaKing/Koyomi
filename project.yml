@@ -66,6 +66,7 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSLocalNetworkUsageDescription: Koyomi 需要連接同一網絡的播放裝置。
+        NSPhotoLibraryAddUsageDescription: Koyomi 需要把播放器截圖存入相簿。
 schemes:
   Koyomi:
     build:
