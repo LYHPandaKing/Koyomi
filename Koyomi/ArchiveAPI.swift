@@ -380,7 +380,7 @@ enum TrackFactory {
             remoteURLString: url.absoluteString,
             coverURLString: detail.bestCoverURL?.absoluteString,
             subtitleURLString: subtitle.flatMap { detail.fileURL($0) }?.absoluteString,
-            duration: chosen.length,
+            duration: chosen.length ?? file.length,
             size: chosen.size,
             format: chosen.format ?? chosen.fileExtension.uppercased(),
             isDerivative: chosen.isDerivative,

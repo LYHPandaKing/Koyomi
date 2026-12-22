@@ -53,11 +53,17 @@ final class StreamProxy: @unchecked Sendable {
         }
     }
 
+    /// 進行中的分部下載（去重）：預熱同播放器同時要同一段時共用同一任務，
+    /// 舊做法重複下載同一段，互相搶頻寬，起播速度跌到接近零。
+    private let inFlightLock = NSLock()
+    private var inFlight: [String: Task<Data?, Never>] = [:]
+
     private init() {
         let configuration = URLSessionConfiguration.default
-        configuration.httpMaximumConnectionsPerHost = 8
-        configuration.timeoutIntervalForRequest = 60
-        configuration.waitsForConnectivity = true
+        configuration.httpMaximumConnectionsPerHost = 12
+        configuration.timeoutIntervalForRequest = 25
+        configuration.timeoutIntervalForResource = 120
+        configuration.waitsForConnectivity = false
         session = URLSession(configuration: configuration)
     }
 
@@ -108,11 +114,20 @@ final class StreamProxy: @unchecked Sendable {
         let lastSegment = (size - 1) / Self.segmentBytes
         warmTasks[key] = Task { [weak self] in
             guard let self else { return }
-            // 尾段先暖：不少 MP4 的 moov 索引在檔尾，播放器起播/seek 都要先讀到。
-            _ = await self.segmentData(route: route, index: lastSegment)
-            for index in firstSegment..<(firstSegment + 3) {
-                if Task.isCancelled { return }
-                _ = await self.segmentData(route: route, index: index)
+            // 尾段平行預熱：moov 索引在檔尾而且可以好大（實測 Aniplex
+            // Online Fest 2023 原檔 5.65GB，moov 26.2MiB 在檔尾），
+            // 只暖最後一段（4MiB）遠遠不夠，播放器要等齊成個索引先有畫面。
+            // 尾 8 段（32MiB）同起播位置 3 段全部平行攞，經去重與播放器
+            // 自己的請求共用，不重複下載。
+            let tailStart = max(firstSegment, lastSegment - 7)
+            var indices = Array(tailStart...lastSegment)
+            for index in firstSegment..<(firstSegment + 3) where index <= lastSegment {
+                if !indices.contains(index) { indices.append(index) }
+            }
+            await withTaskGroup(of: Void.self) { group in
+                for index in indices {
+                    group.addTask { _ = await self.segmentData(route: route, index: index) }
+                }
             }
         }
     }
@@ -275,26 +290,20 @@ final class StreamProxy: @unchecked Sendable {
             connection.cancel()
             return
         }
-        // 逐段供應：段內平行下載，段與段之間順序寫出，播放器可邊收邊播。
+        // 逐段供應：每段拆四份平行下載，按次序即到即寫出——第一份到就
+        // 開始供應，唔使等齊成段 4MiB 先有第一個 byte（起播慢根源之一）。
         var offset = rangeStart
         while offset <= rangeEnd {
             let index = offset / Self.segmentBytes
-            guard let segment = await segmentData(route: route, index: index) else {
+            let segmentStart = index * Self.segmentBytes
+            let segmentEnd = min(segmentStart + Self.segmentBytes, route.size) - 1
+            let sliceEnd = min(segmentEnd, rangeEnd)
+            guard await sendSegmentSlice(connection, route: route, index: index,
+                                         from: offset, to: sliceEnd) else {
                 connection.cancel()
                 return
             }
-            let segmentStart = index * Self.segmentBytes
-            let sliceStart = Int(offset - segmentStart)
-            let sliceEnd = min(segment.count, Int(rangeEnd - segmentStart) + 1)
-            guard sliceStart < sliceEnd else { break }
-            var chunkStart = sliceStart
-            while chunkStart < sliceEnd {
-                let chunkEnd = min(chunkStart + 256 * 1024, sliceEnd)
-                let sent = await sendData(connection, segment.subdata(in: chunkStart..<chunkEnd))
-                if !sent { return }
-                chunkStart = chunkEnd
-            }
-            offset = segmentStart + Int64(sliceEnd)
+            offset = sliceEnd + 1
         }
         connection.cancel()
     }
@@ -303,6 +312,61 @@ final class StreamProxy: @unchecked Sendable {
 
     private func segmentURL(route: Route, index: Int64) -> URL {
         segmentFolder.appendingPathComponent("\(route.cacheKey)-\(index).seg")
+    }
+
+    /// 供應一段之內 [from, to] 範圍：四份平行下載，按次序即到即寫出；
+    /// 齊段時順手寫入快取。任何一份最終失敗回 false，由播放器重試請求，
+    /// 代理內部已先重試三次。
+    private func sendSegmentSlice(_ connection: NWConnection, route: Route, index: Int64,
+                                  from: Int64, to: Int64) async -> Bool {
+        let start = index * Self.segmentBytes
+        let end = min(start + Self.segmentBytes, route.size) - 1
+        let expected = Int(end - start + 1)
+        let fileURL = segmentURL(route: route, index: index)
+        if let cached = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]), cached.count == expected {
+            try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+            let slice = cached.subdata(in: Int(from - start)..<Int(to - start) + 1)
+            return await sendInChunks(connection, slice)
+        }
+        let partSize = (expected + Self.parallelParts - 1) / Self.parallelParts
+        var tasks: [(start: Int64, end: Int64, task: Task<Data?, Never>)] = []
+        for part in 0..<Self.parallelParts {
+            let partStart = start + Int64(part * partSize)
+            if partStart > end { break }
+            let partEnd = min(partStart + Int64(partSize), end + 1) - 1
+            tasks.append((partStart, partEnd, fetchRangeTask(route: route, start: partStart, end: partEnd)))
+        }
+        var combined = Data()
+        combined.reserveCapacity(expected)
+        var complete = true
+        for entry in tasks {
+            guard let data = await entry.task.value else { return false }
+            combined.append(data)
+            // 只寫出請求範圍內的部份，其餘留作快取組裝。
+            let overlapStart = max(from, entry.start)
+            let overlapEnd = min(to, entry.end)
+            if overlapStart <= overlapEnd {
+                let slice = data.subdata(in: Int(overlapStart - entry.start)..<Int(overlapEnd - entry.start) + 1)
+                if !(await sendInChunks(connection, slice)) { complete = false; break }
+            }
+        }
+        if complete && combined.count == expected {
+            let toWrite = combined
+            Task.detached(priority: .utility) { try? toWrite.write(to: fileURL, options: [.atomic]) }
+        }
+        return complete
+    }
+
+    private func sendInChunks(_ connection: NWConnection, _ data: Data) async -> Bool {
+        var chunkStart = 0
+        while chunkStart < data.count {
+            let chunkEnd = min(chunkStart + 256 * 1024, data.count)
+            if !(await sendData(connection, data.subdata(in: chunkStart..<chunkEnd))) {
+                return false
+            }
+            chunkStart = chunkEnd
+        }
+        return true
     }
 
     private func segmentData(route: Route, index: Int64) async -> Data? {
@@ -315,47 +379,63 @@ final class StreamProxy: @unchecked Sendable {
             try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
             return cached
         }
-        // 一段拆四份平行攞，合併後寫入快取再供應。
-        let parts = Self.parallelParts
-        let partSize = (expected + parts - 1) / parts
-        let fetched: [Int: Data] = await withTaskGroup(of: (Int, Data?).self) { group in
-            for part in 0..<parts {
-                let partStart = start + Int64(part * partSize)
-                if partStart > end { break }
-                let partEnd = min(partStart + Int64(partSize), end + 1) - 1
-                group.addTask { [session] in
-                    var request = URLRequest(url: route.upstream)
-                    request.setValue("bytes=\(partStart)-\(partEnd)", forHTTPHeaderField: "Range")
-                    request.setValue("Koyomi/0.2 (iOS; Internet Archive client)", forHTTPHeaderField: "User-Agent")
-                    guard let (data, response) = try? await session.data(for: request),
-                          let http = response as? HTTPURLResponse,
-                          http.statusCode == 206,
-                          data.count == Int(partEnd - partStart + 1) else {
-                        return (part, nil)
-                    }
-                    return (part, data)
-                }
-            }
-            var results: [Int: Data] = [:]
-            for await (part, data) in group {
-                if let data { results[part] = data }
-            }
-            return results
+        let partSize = (expected + Self.parallelParts - 1) / Self.parallelParts
+        var tasks: [Task<Data?, Never>] = []
+        for part in 0..<Self.parallelParts {
+            let partStart = start + Int64(part * partSize)
+            if partStart > end { break }
+            let partEnd = min(partStart + Int64(partSize), end + 1) - 1
+            tasks.append(fetchRangeTask(route: route, start: partStart, end: partEnd))
         }
         var combined = Data()
         combined.reserveCapacity(expected)
-        for part in 0..<parts {
-            let partStart = start + Int64(part * partSize)
-            if partStart > end { break }
-            guard let data = fetched[part] else { return nil }
+        for task in tasks {
+            guard let data = await task.value else { return nil }
             combined.append(data)
         }
         guard combined.count == expected else { return nil }
-        addDownloaded(combined.count)
-        // 寫檔放背景，避免阻塞供應播放器的任務。
         let toWrite = combined
         Task.detached(priority: .utility) { try? toWrite.write(to: fileURL, options: [.atomic]) }
         return combined
+    }
+
+    /// 一份 Range 下載（去重＋重試）：同一範圍同時被預熱同播放器請求時
+    /// 共用同一任務；失敗自動重試三次（短暫停頓），唔好一份失敗就令
+    /// 成段作廢、播放器無限緩衝。完成即計入下載量，OSD 速度反映實況。
+    private func fetchRangeTask(route: Route, start: Int64, end: Int64) -> Task<Data?, Never> {
+        let key = "\(route.cacheKey)|\(start)-\(end)"
+        inFlightLock.lock()
+        if let existing = inFlight[key] {
+            inFlightLock.unlock()
+            return existing
+        }
+        let task = Task<Data?, Never> { [session] in
+            defer {
+                self.inFlightLock.lock()
+                self.inFlight[key] = nil
+                self.inFlightLock.unlock()
+            }
+            for attempt in 0..<3 {
+                if attempt > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 700_000_000)
+                }
+                var request = URLRequest(url: route.upstream)
+                request.timeoutInterval = 25
+                request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                request.setValue("Koyomi/0.2 (iOS; Internet Archive client)", forHTTPHeaderField: "User-Agent")
+                if let (data, response) = try? await session.data(for: request),
+                   let http = response as? HTTPURLResponse,
+                   http.statusCode == 206,
+                   data.count == Int(end - start + 1) {
+                    self.addDownloaded(data.count)
+                    return data
+                }
+            }
+            return nil
+        }
+        inFlight[key] = task
+        inFlightLock.unlock()
+        return task
     }
 
     // MARK: - Sending

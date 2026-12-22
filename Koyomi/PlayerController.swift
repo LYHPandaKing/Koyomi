@@ -118,6 +118,13 @@ final class PlayerController: ObservableObject {
     private var hudClearTask: Task<Void, Never>?
     private var accumulatedSkip: TimeInterval = 0
     private var lastSkipTap = Date.distantPast
+    /// 起播／緩衝停滯看門狗：長時間無進展自動逐步恢復，不無限「正在緩衝」。
+    private var stallReference = Date()
+    private var stallStep = 0
+    private var stallBytes: Int64 = 0
+    private var stallPosition: TimeInterval = 0
+    private var stallPlayable: TimeInterval = 0
+    private var forceDirectNextLoad = false
 
     var currentTrack: PlayableTrack? {
         guard queue.indices.contains(currentIndex) else { return nil }
@@ -268,6 +275,10 @@ final class PlayerController: ObservableObject {
         }
         coordinator.seek(time: target)
         currentTime = target
+        stallReference = Date()
+        stallBytes = StreamProxy.shared.totalDownloadedBytes
+        stallPosition = target
+        stallPlayable = playableTime
         updateNowPlaying()
     }
 
@@ -374,9 +385,15 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    /// PiP 是否可用（引擎未就緒／FFmpeg 引擎時不可用，圖示應停用變暗，
+    /// 不可向用戶顯示內部錯誤紅字）。
+    var isPictureInPictureAvailable: Bool {
+        coordinator.playerLayer?.player.pipController != nil
+    }
+
     func togglePictureInPicture() {
         guard let layer = coordinator.playerLayer, layer.player.pipController != nil else {
-            errorText = "目前引擎未提供子母畫面控制器。"
+            showHUD(symbol: "pip", text: "子母畫面暫不可用")
             return
         }
         layer.isPipActive.toggle()
@@ -452,9 +469,16 @@ final class PlayerController: ObservableObject {
         next(manual: false)
     }
 
-    private func loadCurrent(autoPlay: Bool, resumeOverride: TimeInterval? = nil) {
+    private func loadCurrent(autoPlay: Bool, resumeOverride: TimeInterval? = nil,
+                             preserveRecovery: Bool = false) {
         guard let track = currentTrack else { return }
+        if !preserveRecovery { stallStep = 0 }
+        stallReference = Date()
+        stallBytes = StreamProxy.shared.totalDownloadedBytes
+        stallPosition = resumeOverride ?? 0
+        stallPlayable = 0
         saveProgress(force: false)
+        fillMissingTrackInfo(track)
         errorText = nil
         currentTime = 0
         duration = track.duration ?? 0
@@ -471,6 +495,11 @@ final class PlayerController: ObservableObject {
         configureEngine(for: track)
         if let local = downloads?.localURL(for: track) ?? cache?.completeLocalURL(for: track) {
             sourceURL = local
+            usingProxy = false
+        } else if forceDirectNextLoad {
+            // 看門狗轉直連：繞過本機代理，播放器直接向 IA 伺服器攞串流。
+            forceDirectNextLoad = false
+            sourceURL = track.remoteURL
             usingProxy = false
         } else if isAirPlayRoute {
             // AirPlay 時 Apple TV 要直接攞串流，不能用 127.0.0.1 代理地址。
@@ -576,6 +605,98 @@ final class PlayerController: ObservableObject {
             updateNowPlaying()
         }
         updateOutputRoute()
+        checkStallWatchdog()
+    }
+
+    /// 緩衝停滯看門狗：播放意圖中、緩衝緊、前方無可用內容，而且下載量／
+    /// 播放位置／可播位置長時間無進展（速度跌到接近零），逐步恢復：
+    /// 重新預熱 → 轉直連 → 轉較小衍生版；無衍生版就明示原因停低，
+    /// 不可以黑畫面無限「正在緩衝」。下載仍有實質進展時不打擾
+    /// （例如檔尾 26MiB moov 索引慢速但持續下載緊）。
+    private func checkStallWatchdog() {
+        guard intentPlaying, let track = currentTrack, track.remoteURL != nil,
+              sourceURL?.isFileURL != true else { return }
+        let bytes = StreamProxy.shared.totalDownloadedBytes
+        let progressed = bytes - stallBytes > 256 * 1024
+            || currentTime > stallPosition + 0.5
+            || playableTime > stallPlayable + 0.5
+        if progressed {
+            stallBytes = bytes
+            stallPosition = currentTime
+            stallPlayable = playableTime
+            stallReference = Date()
+            if playableTime > currentTime + 2 { stallStep = 0 }
+            return
+        }
+        guard isBuffering || playableTime <= currentTime + 1 else { return }
+        let threshold: TimeInterval = stallStep == 0 ? 12 : (stallStep == 1 ? 15 : 20)
+        guard Date().timeIntervalSince(stallReference) >= threshold else { return }
+        stallReference = Date()
+        stallBytes = bytes
+        stallPosition = currentTime
+        stallPlayable = playableTime
+        switch stallStep {
+        case 0:
+            stallStep = 1
+            StreamProxy.shared.prioritize(track: track, position: currentTime)
+            showHUD(symbol: "arrow.clockwise", text: "正在重新連接")
+        case 1:
+            stallStep = 2
+            if usingProxy {
+                forceDirectNextLoad = true
+                showHUD(symbol: "antenna.radiowaves.left.and.right", text: "已轉直連播放")
+                loadCurrent(autoPlay: true, resumeOverride: currentTime, preserveRecovery: true)
+            } else {
+                switchToDerivativeOrFail(track)
+            }
+        default:
+            stallStep = 3
+            switchToDerivativeOrFail(track)
+        }
+    }
+
+    private func switchToDerivativeOrFail(_ track: PlayableTrack) {
+        let position = currentTime
+        Task {
+            let detail = try? await ArchiveAPI.shared.itemDetail(identifier: track.identifier)
+            await MainActor.run {
+                guard currentTrack?.id == track.id else { return }
+                if let detail,
+                   let file = detail.playableFiles.first(where: { $0.name == track.fileName })
+                    ?? detail.playableFiles.first(where: { $0.stem == (track.fileName as NSString).deletingPathExtension.lowercased() }),
+                   let derivative = TrackFactory.track(detail: detail, file: file, quality: .derivative),
+                   derivative.fileName != track.fileName {
+                    queue[currentIndex] = derivative
+                    showHUD(symbol: "arrow.down.circle", text: "已轉較小衍生版")
+                    loadCurrent(autoPlay: true, resumeOverride: position, preserveRecovery: true)
+                } else {
+                    // 無衍生版可轉（例如 Aniplex 只有 5.65GB 原檔）：
+                    // 明示停低俾用戶重試，不無限緩衝。
+                    intentPlaying = false
+                    isBuffering = false
+                    isPlaying = false
+                    errorText = "網絡速度不足，未能起播。請檢查網絡後重試。"
+                    showHUD(symbol: "wifi.exclamationmark", text: "未能起播")
+                    updateNowPlaying()
+                }
+            }
+        }
+    }
+
+    /// track 缺時長／大小時（舊歷史紀錄等）向 IA metadata 補回真值，
+    /// 不顯示「長度未知」。
+    private func fillMissingTrackInfo(_ track: PlayableTrack) {
+        guard track.duration == nil || track.size == nil else { return }
+        Task {
+            guard let detail = try? await ArchiveAPI.shared.itemDetail(identifier: track.identifier),
+                  let file = detail.files.first(where: { $0.name == track.fileName }) else { return }
+            await MainActor.run {
+                guard queue.indices.contains(currentIndex), queue[currentIndex].id == track.id else { return }
+                if queue[currentIndex].duration == nil { queue[currentIndex].duration = file.length }
+                if queue[currentIndex].size == nil { queue[currentIndex].size = file.size }
+                if let length = file.length, length > duration { duration = length }
+            }
+        }
     }
 
     private func updateDownloadSpeed() {

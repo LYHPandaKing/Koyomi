@@ -225,14 +225,15 @@ struct PlayerOSDView: View {
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(maxWidth: .infinity)
+                    .frame(minWidth: 0, maxWidth: .infinity)
                     .layoutPriority(-1)
                 if showInfo {
-                    Text("\(Formatters.duration(progress.currentTime)) / \(Formatters.duration(player.displayDuration))")
+                    Text("\(Formatters.duration(progress.currentTime)) / \(player.displayDuration > 0 ? Formatters.duration(player.displayDuration) : "--:--")")
                         .fixedSize()
                     batteryView.fixedSize()
                 }
             }
+            .frame(maxWidth: .infinity)
             .font(.caption.weight(.medium).monospacedDigit())
             .foregroundStyle(.white)
             .shadow(color: .black.opacity(0.6), radius: 3, y: 1)
@@ -360,6 +361,10 @@ struct ExpandedPlayerView: View {
                     controlsOverlay(track, isLandscape: isLandscape && track.isVideo)
                         .frame(width: geometry.size.width, height: geometry.size.height)
                 }
+                // 硬性限闊：任何子層（封面模糊背景、資訊行錯誤字）都不可以
+                // 把控制層撐闊過螢幕，直向全部控制必須入畫面。
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .clipped()
                 .onChange(of: geometry.size) { _, newSize in
                     handleSizeChange(newSize, track: track)
                 }
@@ -455,8 +460,11 @@ struct ExpandedPlayerView: View {
             LinearGradient(colors: [.black.opacity(0.4), .black.opacity(0.8)],
                            startPoint: .top, endPoint: .bottom)
         }
-        .ignoresSafeArea()
+        // 封面圖 700pt 不可以撐闊父層 ZStack（直向爆邊嫌疑之一）：
+        // 背景層嚴格跟父層尺寸，超出裁走。
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
+        .ignoresSafeArea()
         .allowsHitTesting(false)
     }
 
@@ -481,9 +489,10 @@ struct ExpandedPlayerView: View {
                                label: "全螢幕") { toggleOrientation() }
                     iconButton("rotate.right", label: "旋轉畫面") { rotateOrientation() }
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 if track.isVideo {
-                    iconButton("pip", label: "子母畫面") {
+                    iconButton("pip", label: "子母畫面",
+                               enabled: player.isPictureInPictureAvailable) {
                         pokeControls(); player.togglePictureInPicture()
                     }
                     iconButton("camera", label: "截圖存相簿") {
@@ -509,6 +518,7 @@ struct ExpandedPlayerView: View {
                 }
                 .accessibilityLabel("播放速度")
             }
+            .frame(maxWidth: .infinity)
             .opacity(showControls ? 1 : 0)
             .allowsHitTesting(showControls)
 
@@ -523,10 +533,16 @@ struct ExpandedPlayerView: View {
                     .truncationMode(.tail)
                     .layoutPriority(-1)
                 if let error = player.errorText {
-                    Text(error).font(.caption2).foregroundStyle(.red).lineLimit(1)
+                    // 錯誤字必須可截斷：不可截斷的長字會把整行撐闊過螢幕，
+                    // 連帶其他控制爆出右邊（build 8 直向爆邊）。
+                    Text(error).font(.caption2).foregroundStyle(.red)
+                        .lineLimit(1).truncationMode(.tail)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(-1)
                     Button("重試") { player.retryPlayback() }.font(.caption2.bold())
+                        .fixedSize()
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Menu {
                     if player.audioTracks.isEmpty {
                         Text("沒有可選音軌")
@@ -598,6 +614,7 @@ struct ExpandedPlayerView: View {
                 } label: { circleIcon("ellipsis") }
                 .accessibilityLabel("更多")
             }
+            .frame(maxWidth: .infinity)
             .opacity(showControls ? 1 : 0)
             .allowsHitTesting(showControls)
 
@@ -650,8 +667,11 @@ struct ExpandedPlayerView: View {
                     .opacity(showControls ? 1 : 0)
                     .allowsHitTesting(showControls)
                 }
+                .frame(maxWidth: .infinity)
             }
+            .frame(maxWidth: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, isLandscape ? max(20, safeInsets.leading + 10) : 18)
         .padding(.top, isLandscape ? 10 : 6)
         .padding(.bottom, isLandscape ? max(12, safeInsets.bottom + 4) : 10)
@@ -664,12 +684,15 @@ struct ExpandedPlayerView: View {
     }
 
     private func iconButton(_ symbol: String, label: String,
+                            enabled: Bool = true,
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.title3)
                 .frame(width: 34, height: 34)
+                .opacity(enabled ? 1 : 0.35)
         }
+        .disabled(!enabled)
         .accessibilityLabel(label)
     }
 

@@ -63,7 +63,10 @@ struct RootView: View {
                     // 截圖後位置都正確，不會沉到螢幕底外。
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         if player.currentTrack != nil && !player.isExpanded {
-                            Color.clear.frame(height: 76)
+                            // 佔位要計埋 tab bar：內容區底 = tab bar 頂，
+                            // mini 卡高 64＋上下間距，佔位不足會遮住最底一行
+                            // （build 8 遮「清除全部歷史」根源）。
+                            Color.clear.frame(height: horizontalSizeClass == .regular ? 84 : 128)
                         }
                     }
 
