@@ -15,6 +15,7 @@ struct KoyomiApp: App {
                 .environmentObject(downloads)
                 .environmentObject(cache)
                 .environmentObject(player)
+                .environmentObject(player.progress)
                 .environmentObject(upload)
                 .task {
                     player.configure(library: library, downloads: downloads, cache: cache)
@@ -44,6 +45,7 @@ enum RootSection: String, CaseIterable, Identifiable {
 
 struct RootView: View {
     @EnvironmentObject private var player: PlayerController
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selection: RootSection? = .explore
 
@@ -56,12 +58,12 @@ struct RootView: View {
             ZStack(alignment: .topLeading) {
                 mainContent
                     .frame(width: geometry.size.width, height: geometry.size.height)
+                    // 只留固定高度佔位令內容捲到底不被遮；mini 卡本身在
+                    // Root 層錨定（與播放畫面同一座標系），縮下／旋轉／
+                    // 截圖後位置都正確，不會沉到螢幕底外。
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         if player.currentTrack != nil && !player.isExpanded {
-                            MiniPlayerView()
-                                .padding(.horizontal, 12)
-                                .padding(.top, 4)
-                                .padding(.bottom, horizontalSizeClass == .regular ? 16 : 8)
+                            Color.clear.frame(height: 76)
                         }
                     }
 
@@ -82,17 +84,37 @@ struct RootView: View {
                         .zIndex(2)
                 }
 
+                if player.currentTrack != nil && !player.isExpanded {
+                    MiniPlayerView()
+                        .frame(width: max(geometry.size.width - 24, 0), height: 64)
+                        .offset(x: 12, y: miniPlayerY(geometry))
+                        .zIndex(2)
+                }
+
                 if player.currentTrack != nil {
                     PlayerSurfaceView()
                         .frame(width: surfaceWidth(geometry), height: surfaceHeight(geometry))
                         .offset(x: surfaceX(geometry), y: surfaceY(geometry))
                         .zIndex(3)
                         .allowsHitTesting(player.isExpanded)
-                        .animation(.easeInOut(duration: 0.25), value: player.isExpanded)
                 }
             }
             .statusBarHidden(player.isExpanded && (player.currentTrack?.isVideo ?? false))
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                player.startPictureInPictureOnBackground()
+            } else if phase == .active {
+                player.restoreFromPictureInPicture()
+            }
+        }
+    }
+
+    /// Mini 卡錨定 tab bar 上方：卡高 64，底部留 8。
+    private func miniPlayerY(_ geometry: GeometryProxy) -> CGFloat {
+        let tabBarHeight: CGFloat = horizontalSizeClass == .regular ? 0 : 49
+        let bottomPadding: CGFloat = horizontalSizeClass == .regular ? 16 : 8
+        return geometry.size.height - tabBarHeight - bottomPadding - 64
     }
 
     @ViewBuilder
@@ -189,7 +211,7 @@ struct RootView: View {
             // 與直向版面頂部工具列（56 高）下方影片區對齊。
             return 56
         }
-        let bottomPadding: CGFloat = horizontalSizeClass == .regular ? 24 : 65
-        return geometry.size.height - bottomPadding - surfaceHeight(geometry)
+        // 與 mini 卡同一錨點：卡內左側縮圖位置（卡 padding 12、垂直置中）。
+        return miniPlayerY(geometry) + (64 - surfaceHeight(geometry)) / 2
     }
 }

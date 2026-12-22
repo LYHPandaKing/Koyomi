@@ -19,7 +19,9 @@ final class KoyomiOptions: KSOptions {
         isAccurateSeek = false
         isSeekedAutoPlay = true
         autoSelectEmbedSubtitle = true
-        canStartPictureInPictureAutomaticallyFromInline = true
+        // 不可自動由 inline 啟動 PiP：app 內縮下只用 mini player，
+        // 自動 PiP 會留孤兒縮圖浮在前景。離開 app 時才手動啟動。
+        canStartPictureInPictureAutomaticallyFromInline = false
         registerRemoteControll = false
         startPlayTime = resumePosition
         userAgent = "Koyomi/0.2 (iOS; Internet Archive client)"
@@ -28,6 +30,14 @@ final class KoyomiOptions: KSOptions {
     override func filter(log: String) {
         // 不執行 2.3.4 的 interlace detector。
     }
+}
+
+/// 播放進度獨立發布：每 0.5 秒更新只觸發播放器／OSD 本身重繪，
+/// 不經 PlayerController 全域 @Published 令 Root、清單、詳情頁跟住重繪
+/// （背景播放時前景捲動 lag／疊字殘影的根源）。
+@MainActor
+final class PlayerProgress: ObservableObject {
+    @Published var downloadSpeed: Double = 0
 }
 
 struct TrackOption: Identifiable, Hashable {
@@ -66,8 +76,20 @@ final class PlayerController: ObservableObject {
     /// 手勢 HUD（亮度／音量／進退秒數／拖進度預覽），短暫顯示。
     @Published var hudText: String?
     @Published var hudSymbol: String = "sun.max.fill"
-    /// OSD 即時加載速度（bytes/sec，平滑後）。
-    @Published var downloadSpeed: Double = 0
+    /// 進度／緩衝／速度（獨立 ObservableObject，見 PlayerProgress）。
+    let progress = PlayerProgress()
+    var currentTime: TimeInterval {
+        get { progress.currentTime }
+        set { progress.currentTime = newValue }
+    }
+    var playableTime: TimeInterval {
+        get { progress.playableTime }
+        set { progress.playableTime = newValue }
+    }
+    var downloadSpeed: Double {
+        get { progress.downloadSpeed }
+        set { progress.downloadSpeed = newValue }
+    }
 
     let coordinator = KSVideoPlayer.Coordinator()
 
@@ -301,6 +323,21 @@ final class PlayerController: ObservableObject {
     }
 
     var systemVolume: Float { AVAudioSession.sharedInstance().outputVolume }
+
+    /// 離開 app 時才啟動 PiP（影片播放中）；app 內縮下只用 mini player。
+    func startPictureInPictureOnBackground() {
+        guard currentTrack?.isVideo == true, isPlaying,
+              let layer = coordinator.playerLayer,
+              layer.player.pipController != nil, !layer.isPipActive else { return }
+        layer.isPipActive = true
+    }
+
+    /// 回到前景時收起 PiP 並返回全屏播放器（點按 PiP 回 app 同理）。
+    func restoreFromPictureInPicture() {
+        guard let layer = coordinator.playerLayer, layer.isPipActive else { return }
+        layer.isPipActive = false
+        isExpanded = true
+    }
 
     func togglePictureInPicture() {
         guard let layer = coordinator.playerLayer, layer.player.pipController != nil else {

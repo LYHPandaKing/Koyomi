@@ -207,6 +207,7 @@ private struct SurfaceGestures<Tap: Gesture, Drag: Gesture>: ViewModifier {
 /// 控制介面隱藏時仍顯示（設定可關）。
 struct PlayerOSDView: View {
     @EnvironmentObject private var player: PlayerController
+    @EnvironmentObject private var progress: PlayerProgress
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 5)) { _ in
@@ -217,7 +218,7 @@ struct PlayerOSDView: View {
                 }
                 Spacer()
                 osdCapsule {
-                    Text("\(Formatters.duration(player.currentTime)) / \(Formatters.duration(player.displayDuration))")
+                    Text("\(Formatters.duration(progress.currentTime)) / \(Formatters.duration(player.displayDuration))")
                     batteryView
                 }
             }
@@ -246,7 +247,7 @@ struct PlayerOSDView: View {
     }
 
     private var speedText: String {
-        let speed = player.downloadSpeed
+        let speed = progress.downloadSpeed
         if speed >= 1024 * 1024 {
             return String(format: "%.1f MB/s", speed / 1024 / 1024)
         }
@@ -316,7 +317,9 @@ struct MiniPlayerView: View {
                 .accessibilityLabel("下一首／集")
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .frame(height: 64)
+            .contentShape(RoundedRectangle(cornerRadius: 22))
+            .onTapGesture { player.isExpanded = true }
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
             .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.18), lineWidth: 0.5))
             .shadow(radius: 8, y: 2)
@@ -329,6 +332,7 @@ struct MiniPlayerView: View {
 
 struct ExpandedPlayerView: View {
     @EnvironmentObject private var player: PlayerController
+    @EnvironmentObject private var progress: PlayerProgress
     @EnvironmentObject private var library: LibraryStore
     var safeInsets: EdgeInsets = EdgeInsets()
     @State private var seekValue: Double = 0
@@ -648,12 +652,12 @@ struct ExpandedPlayerView: View {
 
     private var seekBar: some View {
         let duration = max(player.displayDuration, 1)
-        let current = isSeeking ? seekValue : player.currentTime
+        let current = isSeeking ? seekValue : progress.currentTime
         return VStack(spacing: 5) {
             GeometryReader { geo in
                 let width = geo.size.width
                 let played = min(max(current / duration, 0), 1)
-                let buffered = min(max(player.playableTime / duration, 0), 1)
+                let buffered = min(max(progress.playableTime / duration, 0), 1)
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.22))
                         .frame(height: isSeeking ? 6 : 4)
