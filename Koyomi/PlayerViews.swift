@@ -1,5 +1,6 @@
 import AVKit
 import KSPlayer
+import MediaPlayer
 import SwiftUI
 
 // MARK: - 播放畫面（手勢層）
@@ -17,6 +18,10 @@ struct PlayerSurfaceView: View {
         GeometryReader { geometry in
             ZStack(alignment: .bottom) {
                 Color.black
+                // 隱藏 MPVolumeView 在層級內：手勢改音量時抑制系統音量 HUD
+                // （舊做法 slider 不在層級，系統 HUD 彈出走位）。
+                HiddenVolumeView().frame(width: 1, height: 1).opacity(0.01)
+                    .allowsHitTesting(false)
                 if let url = player.sourceURL, let options = player.options {
                     KSVideoPlayer(coordinator: player.coordinator, url: url, options: options)
                         .onStateChanged { layer, state in
@@ -39,13 +44,6 @@ struct PlayerSurfaceView: View {
                         .padding(.horizontal, 12)
                         .padding(.bottom, player.isExpanded && player.controlsVisible ? 92 : 14)
                         .animation(.easeInOut(duration: 0.25), value: player.controlsVisible)
-                }
-                if player.isBuffering && player.isExpanded {
-                    ProgressView()
-                        .tint(.white)
-                        .controlSize(.large)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .allowsHitTesting(false)
                 }
                 if let hud = player.hudText, player.isExpanded {
                     VStack(spacing: 6) {
@@ -330,12 +328,13 @@ struct MiniPlayerView: View {
     }
 }
 
-// MARK: - 全屏播放器
+// MARK: - 全屏播放器（Apple 原生風格、圖標為主、玻璃膠囊）
 
 struct ExpandedPlayerView: View {
     @EnvironmentObject private var player: PlayerController
     @EnvironmentObject private var progress: PlayerProgress
     @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var downloads: DownloadManager
     var safeInsets: EdgeInsets = EdgeInsets()
     @State private var seekValue: Double = 0
     @State private var isSeeking = false
@@ -353,21 +352,19 @@ struct ExpandedPlayerView: View {
                         Color.black.ignoresSafeArea()
                         LinearGradient(colors: [.black.opacity(0.45), .clear, .clear, .black.opacity(0.5)],
                                        startPoint: .top, endPoint: .bottom)
-                            .ignoresSafeArea()
-                            .allowsHitTesting(false)
+                            .ignoresSafeArea().allowsHitTesting(false)
                     } else {
                         blurredBackdrop(track)
                     }
                     controlsOverlay(track, isLandscape: isLandscape && track.isVideo)
                         .frame(width: geometry.size.width, height: geometry.size.height)
+                    if player.isBuffering || player.prebufferTarget != nil {
+                        bufferingCard(track)
+                    }
                 }
-                // 硬性限闊：任何子層（封面模糊背景、資訊行錯誤字）都不可以
-                // 把控制層撐闊過螢幕，直向全部控制必須入畫面。
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .clipped()
-                .onChange(of: geometry.size) { _, newSize in
-                    handleSizeChange(newSize, track: track)
-                }
+                .onChange(of: geometry.size) { _, newSize in handleSizeChange(newSize, track: track) }
             }
         }
         .sheet(isPresented: $showOutput) { OutputDeviceView() }
@@ -375,6 +372,7 @@ struct ExpandedPlayerView: View {
         .onAppear { scheduleAutoHide() }
         .onChange(of: player.controlsVisible) { _, _ in scheduleAutoHide() }
         .onChange(of: player.isPlaying) { _, _ in scheduleAutoHide() }
+        .onChange(of: player.isBuffering) { _, _ in scheduleAutoHide() }
         .onChange(of: showQueue) { _, _ in scheduleAutoHide() }
         .onChange(of: showOutput) { _, _ in scheduleAutoHide() }
         .onReceive(NotificationCenter.default.publisher(
@@ -391,12 +389,7 @@ struct ExpandedPlayerView: View {
     }
 
     private func handleSizeChange(_ size: CGSize, track: PlayableTrack) {
-        // 旋轉後即時重排並顯示控制（用戶主動鎖定除外），
-        // 確保橫向單擊／掣點按永遠有反應、關閉掣返到 app。
-        if !player.controlsLocked {
-            player.controlsVisible = true
-            scheduleAutoHide()
-        }
+        if !player.controlsLocked { player.controlsVisible = true; scheduleAutoHide() }
         guard track.isVideo else { return }
         if size.width > size.height {
             lastLandscape = true
@@ -408,15 +401,9 @@ struct ExpandedPlayerView: View {
                 }
             }
         } else if player.isLandscapeFullscreen {
-            if UIDevice.current.orientation.isLandscape {
-                requestOrientations(.landscape)
-            } else {
-                player.isLandscapeFullscreen = false
-                lastLandscape = false
-            }
-        } else {
-            lastLandscape = false
-        }
+            if UIDevice.current.orientation.isLandscape { requestOrientations(.landscape) }
+            else { player.isLandscapeFullscreen = false; lastLandscape = false }
+        } else { lastLandscape = false }
     }
 
     private func requestOrientations(_ mask: UIInterfaceOrientationMask) {
@@ -428,15 +415,14 @@ struct ExpandedPlayerView: View {
     private func scheduleAutoHide() {
         hideTask?.cancel()
         guard player.controlsVisible, player.isPlaying, !player.isBuffering,
+              player.prebufferTarget == nil,
               !showQueue, !showOutput, !isSeeking, !player.controlsLocked else { return }
         hideTask = Task {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if player.isPlaying && !showQueue && !showOutput && !isSeeking {
-                    withAnimation(.easeInOut(duration: 0.3)) {
-                        player.controlsVisible = false
-                    }
+                if player.isPlaying && !player.isBuffering && !showQueue && !showOutput && !isSeeking {
+                    withAnimation(.easeInOut(duration: 0.3)) { player.controlsVisible = false }
                 }
             }
         }
@@ -455,272 +441,256 @@ struct ExpandedPlayerView: View {
             CoverImage(url: track.coverURL,
                        fallbackURL: URL(string: "https://archive.org/services/img/\(track.identifier)"),
                        size: 700)
-                .blur(radius: 70)
-                .opacity(0.5)
+                .blur(radius: 70).opacity(0.5)
             LinearGradient(colors: [.black.opacity(0.4), .black.opacity(0.8)],
                            startPoint: .top, endPoint: .bottom)
         }
-        // 封面圖 700pt 不可以撐闊父層 ZStack（直向爆邊嫌疑之一）：
-        // 背景層嚴格跟父層尺寸，超出裁走。
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
+        .clipped().ignoresSafeArea().allowsHitTesting(false)
     }
 
-    // MARK: - 參考圖佈局（直向／橫向同一語言，白色線條圖示、無底色）
+    // MARK: 圖標玻璃掣
+
+    private func glassIcon(_ symbol: String, label: String, enabled: Bool = true,
+                           action: @escaping () -> Void) -> some View {
+        Button { pokeControls(); action() } label: {
+            Image(systemName: symbol).font(.body.weight(.medium))
+                .frame(width: 40, height: 40)
+                .opacity(enabled ? 1 : 0.35)
+        }
+        .disabled(!enabled).accessibilityLabel(label)
+    }
+
+    private func capsule<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 2) { content() }
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
+            .environment(\.colorScheme, .dark)
+    }
 
     private func controlsOverlay(_ track: PlayableTrack, isLandscape: Bool) -> some View {
         let showControls = player.controlsVisible && !player.controlsLocked
-        return VStack(spacing: 12) {
-            // 頂行：時間＋速度 / 標題 / 進度＋電池（OSD 長駐，控制隱藏仍留）
-            PlayerOSDView(title: track.title,
+        return VStack(spacing: 10) {
+            PlayerOSDView(title: isLandscape ? track.title : "",
                           showInfo: library.settings.playerOSDEnabled)
-            // 圖示列
-            HStack(spacing: isLandscape ? 22 : 12) {
-                iconButton("xmark", label: "收起播放器") { closePlayer() }
-                iconButton("airplayvideo", label: "輸出裝置") {
-                    pokeControls(); showOutput = true
-                }
-                if track.isVideo {
-                    iconButton(player.isLandscapeFullscreen
-                               ? "arrow.down.right.and.arrow.up.left"
-                               : "arrow.up.left.and.arrow.down.right",
-                               label: "全螢幕") { toggleOrientation() }
-                    iconButton("rotate.right", label: "旋轉畫面") { rotateOrientation() }
+            // 頂欄：左收起膠囊、右功能膠囊，全部圖標
+            HStack {
+                capsule {
+                    glassIcon(isLandscape ? "xmark" : "chevron.down", label: "收起播放器") { closePlayer() }
                 }
                 Spacer(minLength: 8)
-                if track.isVideo {
-                    iconButton("pip", label: "子母畫面",
-                               enabled: player.isPictureInPictureAvailable) {
-                        pokeControls(); player.togglePictureInPicture()
-                    }
-                    iconButton("camera", label: "截圖存相簿") {
-                        pokeControls(); player.captureScreenshot()
-                    }
-                }
-                Menu {
-                    ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { rate in
-                        Button {
-                            player.setRate(rate)
-                        } label: {
-                            if player.playbackRate == rate {
-                                Label("\(rate.formatted()) 倍", systemImage: "checkmark")
-                            } else {
-                                Text("\(rate.formatted()) 倍")
-                            }
+                capsule {
+                    glassIcon("airplayvideo", label: "輸出裝置") { showOutput = true }
+                    if track.isVideo {
+                        glassIcon("pip", label: "子母畫面",
+                                  enabled: player.isPictureInPictureAvailable) {
+                            player.togglePictureInPicture()
                         }
+                        glassIcon("camera", label: "截圖存相簿") { player.captureScreenshot() }
+                        glassIcon(player.isLandscapeFullscreen
+                                  ? "arrow.down.right.and.arrow.up.left"
+                                  : "arrow.up.left.and.arrow.down.right",
+                                  label: "全螢幕") { toggleOrientation() }
                     }
-                } label: {
-                    Image(systemName: "gauge.with.dots.needle.50percent")
-                        .font(.title3)
-                        .frame(width: 34, height: 34)
+                    moreMenu(track)
                 }
-                .accessibilityLabel("播放速度")
             }
-            .frame(maxWidth: .infinity)
-            .opacity(showControls ? 1 : 0)
-            .allowsHitTesting(showControls)
+            .opacity(showControls ? 1 : 0).allowsHitTesting(showControls)
 
             Spacer()
 
-            // 資訊行＋圓形線條圖示
-            HStack(alignment: .center, spacing: 14) {
-                Text(infoLine(track))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.85))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(-1)
-                if let error = player.errorText {
-                    // 錯誤字必須可截斷：不可截斷的長字會把整行撐闊過螢幕，
-                    // 連帶其他控制爆出右邊（build 8 直向爆邊）。
-                    Text(error).font(.caption2).foregroundStyle(.red)
+            if !isLandscape {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(track.title).font(.title3.bold()).lineLimit(2)
+                    Text(infoLine(track)).font(.caption).foregroundStyle(.white.opacity(0.65))
                         .lineLimit(1).truncationMode(.tail)
-                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                        .layoutPriority(-1)
-                    Button("重試") { player.retryPlayback() }.font(.caption2.bold())
-                        .fixedSize()
+                    if let error = player.errorText {
+                        HStack(spacing: 8) {
+                            Text(error).font(.caption).foregroundStyle(.red)
+                                .lineLimit(1).truncationMode(.tail)
+                            Button("重試") { player.retryPlayback() }.font(.caption.bold())
+                        }
+                    }
                 }
-                Spacer(minLength: 4)
-                Menu {
-                    if player.audioTracks.isEmpty {
-                        Text("沒有可選音軌")
-                    } else {
-                        ForEach(player.audioTracks) { audioTrack in
-                            Button {
-                                player.selectAudioTrack(id: audioTrack.id)
-                            } label: {
-                                if audioTrack.isEnabled {
-                                    Label(audioTrack.name, systemImage: "checkmark")
-                                } else {
-                                    Text(audioTrack.name)
-                                }
-                            }
-                        }
-                    }
-                } label: { circleIcon("waveform") }
-                .accessibilityLabel("音軌")
-                Menu {
-                    Button {
-                        player.selectSubtitleTrack(id: nil)
-                    } label: {
-                        if !player.subtitlesEnabled {
-                            Label("關閉字幕", systemImage: "checkmark")
-                        } else {
-                            Text("關閉字幕")
-                        }
-                    }
-                    ForEach(player.subtitleTracks) { subtitleTrack in
-                        Button {
-                            player.selectSubtitleTrack(id: subtitleTrack.id)
-                        } label: {
-                            if subtitleTrack.isEnabled && player.subtitlesEnabled {
-                                Label(subtitleTrack.name, systemImage: "checkmark")
-                            } else {
-                                Text(subtitleTrack.name)
-                            }
-                        }
-                    }
-                    if player.subtitleTracks.isEmpty {
-                        Text(player.currentTrack?.subtitleURL == nil
-                             ? "沒有內嵌或外掛字幕" : "使用外掛字幕檔")
-                    }
-                } label: { circleIcon("captions.bubble") }
-                .accessibilityLabel("字幕")
-                Menu {
-                    Button {
-                        library.toggleFavorite(track: track)
-                    } label: {
-                        Label(library.isFavorite(trackID: track.id) ? "取消收藏" : "收藏",
-                              systemImage: library.isFavorite(trackID: track.id) ? "heart.fill" : "heart")
-                    }
-                    Button {
-                        player.toggleShuffle()
-                    } label: {
-                        Label("隨機播放", systemImage: player.shuffleEnabled ? "checkmark" : "shuffle")
-                    }
-                    Button {
-                        player.cycleRepeat()
-                    } label: {
-                        Label("重複：\(player.repeatMode.rawValue)",
-                              systemImage: player.repeatMode == .one ? "repeat.1" : "repeat")
-                    }
-                    Button {
-                        pokeControls(); showOutput = true
-                    } label: {
-                        Label("輸出裝置：\(player.outputDescription)", systemImage: player.outputSymbol)
-                    }
-                } label: { circleIcon("ellipsis") }
-                .accessibilityLabel("更多")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .opacity(showControls ? 1 : 0).allowsHitTesting(showControls)
             }
-            .frame(maxWidth: .infinity)
-            .opacity(showControls ? 1 : 0)
-            .allowsHitTesting(showControls)
 
-            // 進度行
-            progressRow
-                .opacity(showControls ? 1 : 0)
-                .allowsHitTesting(showControls)
+            progressRow.opacity(showControls ? 1 : 0).allowsHitTesting(showControls)
 
-            // 最底行：鎖定 / 上一集・播放・下一集 / 隊列
+            // 播放控制：上一集、退15、播放玻璃圓、進15、下一集
             ZStack {
-                HStack(spacing: isLandscape ? 44 : 36) {
-                    Button { pokeControls(); player.previous() } label: {
-                        Image(systemName: "backward.end.fill").font(.title)
-                    }
-                    .accessibilityLabel("上一集")
+                HStack(spacing: isLandscape ? 34 : 26) {
+                    glassIcon("backward.end.fill", label: "上一集") { player.previous() }
+                    glassIcon("gobackward.15", label: "退後 15 秒") { player.skip(seconds: -15) }
                     Button { pokeControls(); player.togglePlayPause() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 44, weight: .medium))
+                            .font(.system(size: 26, weight: .semibold))
+                            .frame(width: 62, height: 62)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().strokeBorder(.white.opacity(0.2), lineWidth: 0.5))
+                            .environment(\.colorScheme, .dark)
                     }
                     .accessibilityLabel(player.isPlaying ? "暫停" : "播放")
-                    Button { pokeControls(); player.next() } label: {
-                        Image(systemName: "forward.end.fill").font(.title)
-                    }
-                    .accessibilityLabel("下一集")
+                    glassIcon("goforward.15", label: "前進 15 秒") { player.skip(seconds: 15) }
+                    glassIcon("forward.end.fill", label: "下一集") { player.next() }
                 }
-                .opacity(showControls ? 1 : 0)
-                .allowsHitTesting(showControls)
                 HStack {
-                    Button {
+                    glassIcon(player.controlsLocked ? "lock.fill" : "lock.open",
+                              label: player.controlsLocked ? "解鎖控制" : "鎖定控制") {
                         player.controlsLocked.toggle()
-                        if player.controlsLocked {
-                            player.controlsVisible = false
-                            hideTask?.cancel()
-                        } else {
-                            pokeControls()
-                        }
-                    } label: {
-                        Image(systemName: player.controlsLocked ? "lock.fill" : "lock.open")
-                            .font(.title3)
-                            .frame(width: 40, height: 40)
-                            .opacity(player.controlsLocked ? 0.55 : 1)
+                        if player.controlsLocked { player.controlsVisible = false; hideTask?.cancel() }
+                        else { pokeControls() }
                     }
-                    .accessibilityLabel(player.controlsLocked ? "解鎖控制" : "鎖定控制")
+                    .opacity(player.controlsLocked ? 0.55 : (showControls ? 1 : 0))
                     Spacer()
-                    Button { pokeControls(); showQueue = true } label: {
-                        Image(systemName: "list.bullet").font(.title3)
-                            .frame(width: 40, height: 40)
-                    }
-                    .accessibilityLabel("播放隊列")
-                    .opacity(showControls ? 1 : 0)
-                    .allowsHitTesting(showControls)
+                    glassIcon("list.bullet", label: "播放隊列") { showQueue = true }
+                        .opacity(showControls ? 1 : 0).allowsHitTesting(showControls)
                 }
-                .frame(maxWidth: .infinity)
             }
             .frame(maxWidth: .infinity)
+
+            // 工具列：輸出、字幕、音軌、收藏（圖標）
+            HStack(spacing: 18) {
+                glassIcon(player.outputSymbol, label: "輸出裝置：\(player.outputDescription)") { showOutput = true }
+                subtitleMenu
+                audioMenu
+                glassIcon(library.isFavorite(trackID: track.id) ? "heart.fill" : "heart",
+                          label: "收藏") { library.toggleFavorite(track: track) }
+            }
+            .opacity(showControls ? 1 : 0).allowsHitTesting(showControls)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, isLandscape ? max(20, safeInsets.leading + 10) : 18)
         .padding(.top, isLandscape ? 10 : 6)
         .padding(.bottom, isLandscape ? max(12, safeInsets.bottom + 4) : 10)
-        .foregroundStyle(.white)
-        .tint(.white)
-        .buttonStyle(.plain)
+        .foregroundStyle(.white).tint(.white).buttonStyle(.plain)
         .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
         .environment(\.colorScheme, .dark)
         .animation(.easeInOut(duration: 0.3), value: player.controlsVisible)
     }
 
-    private func iconButton(_ symbol: String, label: String,
-                            enabled: Bool = true,
-                            action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.title3)
-                .frame(width: 34, height: 34)
-                .opacity(enabled ? 1 : 0.35)
+    private func moreMenu(_ track: PlayableTrack) -> some View {
+        Menu {
+            Menu("播放速度") {
+                ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { rate in
+                    Button { player.setRate(rate) } label: {
+                        if player.playbackRate == rate {
+                            Label("\(rate.formatted()) 倍", systemImage: "checkmark")
+                        } else { Text("\(rate.formatted()) 倍") }
+                    }
+                }
+            }
+            Button { player.toggleShuffle() } label: {
+                Label("隨機播放", systemImage: player.shuffleEnabled ? "checkmark" : "shuffle")
+            }
+            Button { player.cycleRepeat() } label: {
+                Label("重複：\(player.repeatMode.rawValue)",
+                      systemImage: player.repeatMode == .one ? "repeat.1" : "repeat")
+            }
+            if track.isVideo {
+                Button { rotateOrientation() } label: { Label("旋轉畫面", systemImage: "rotate.right") }
+            }
+            Section(infoLine(track)) {}
+        } label: {
+            Image(systemName: "ellipsis").font(.body.weight(.medium)).frame(width: 40, height: 40)
         }
-        .disabled(!enabled)
-        .accessibilityLabel(label)
+        .accessibilityLabel("更多")
     }
 
-    private func circleIcon(_ symbol: String) -> some View {
-        Image(systemName: symbol)
-            .font(.body)
-            .frame(width: 38, height: 38)
-            .overlay { Circle().strokeBorder(.white.opacity(0.75), lineWidth: 1.2) }
+    private var subtitleMenu: some View {
+        Menu {
+            Button { player.selectSubtitleTrack(id: nil) } label: {
+                if !player.subtitlesEnabled { Label("關閉字幕", systemImage: "checkmark") }
+                else { Text("關閉字幕") }
+            }
+            ForEach(player.subtitleTracks) { t in
+                Button { player.selectSubtitleTrack(id: t.id) } label: {
+                    if t.isEnabled && player.subtitlesEnabled { Label(t.name, systemImage: "checkmark") }
+                    else { Text(t.name) }
+                }
+            }
+            if player.subtitleTracks.isEmpty {
+                Text(player.currentTrack?.subtitleURL == nil ? "沒有內嵌或外掛字幕" : "使用外掛字幕檔")
+            }
+        } label: {
+            Image(systemName: player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+                .font(.body.weight(.medium)).frame(width: 40, height: 40)
+        }
+        .accessibilityLabel("字幕")
     }
 
-    /// 資訊行只顯示攞到真值的項目。
+    private var audioMenu: some View {
+        Menu {
+            if player.audioTracks.isEmpty { Text("沒有可選音軌") }
+            ForEach(player.audioTracks) { t in
+                Button { player.selectAudioTrack(id: t.id) } label: {
+                    if t.isEnabled { Label(t.name, systemImage: "checkmark") } else { Text(t.name) }
+                }
+            }
+        } label: {
+            Image(systemName: "waveform").font(.body.weight(.medium)).frame(width: 40, height: 40)
+        }
+        .accessibilityLabel("音軌")
+    }
+
+    /// 緩衝／預載卡：明示速度、已緩衝、估計；速度低過碼率俾揀預載或下載，
+    /// 唔好黑畫面無限「正在緩衝」。
+    private func bufferingCard(_ track: PlayableTrack) -> some View {
+        let bitrate: Double = {
+            guard let size = track.size, let d = track.duration, d > 0 else { return 0 }
+            return Double(size) / d
+        }()
+        let speed = progress.downloadSpeed
+        let ahead = max(0, progress.playableTime - progress.currentTime)
+        let slow = bitrate > 0 && speed > 0 && speed < bitrate
+        return VStack(spacing: 10) {
+            ProgressView().tint(.white)
+            Text(player.prebufferTarget != nil ? "正在預載" : "正在緩衝")
+                .font(.subheadline.bold())
+            Text("已緩衝至 \(Formatters.duration(progress.playableTime))（前方 \(Int(ahead)) 秒）· \(speedText(speed))")
+                .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.8))
+            if slow {
+                Text("網絡速度低過影片碼率（約 \(String(format: "%.1f", bitrate * 8 / 1_000_000)) Mbps），即播會窒。")
+                    .font(.caption).multilineTextAlignment(.center)
+                    .foregroundStyle(.white.opacity(0.8))
+                HStack(spacing: 10) {
+                    Button("預載 60 秒先播") { player.startPrebuffer(seconds: 60) }
+                        .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                    Button("下載離線") { downloads.download(track: track) }
+                        .buttonStyle(.bordered).tint(.white)
+                }
+                .font(.caption.bold())
+            }
+            if player.prebufferTarget != nil {
+                Button("取消預載，即時播放") { player.cancelPrebuffer() }
+                    .font(.caption.bold()).tint(.white)
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: 330)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
+        .environment(\.colorScheme, .dark)
+        .foregroundStyle(.white)
+    }
+
+    private func speedText(_ speed: Double) -> String {
+        speed >= 1024 * 1024
+            ? String(format: "%.1f MB/s", speed / 1024 / 1024)
+            : "\(Int(speed / 1024)) KB/s"
+    }
+
     private func infoLine(_ track: PlayableTrack) -> String {
         var parts: [String] = []
-        if player.engineName.contains("AVPlayer") {
-            parts.append("HW")
-        } else if player.engineName.contains("FFmpeg") {
-            parts.append("FFmpeg")
-        }
-        if let format = track.format, !format.isEmpty {
-            parts.append(format.uppercased())
-        }
+        if player.engineName.contains("AVPlayer") { parts.append("HW") }
+        else if player.engineName.contains("FFmpeg") { parts.append("FFmpeg") }
+        if let format = track.format, !format.isEmpty { parts.append(format.uppercased()) }
         parts.append(track.isDerivative ? "衍生版" : "原檔")
         if let size = track.size, let duration = track.duration, duration > 0, size > 0 {
-            let kbps = Int(Double(size) * 8 / duration / 1000)
-            parts.append("\(kbps) kbps")
+            parts.append("\(Int(Double(size) * 8 / duration / 1000)) kbps")
         }
-        if player.isBuffering { parts.append("正在緩衝") }
-        return parts.joined(separator: "  ")
+        return parts.joined(separator: " · ")
     }
 
     private func closePlayer() {
@@ -735,8 +705,7 @@ struct ExpandedPlayerView: View {
 
     private func toggleOrientation() {
         if player.isLandscapeFullscreen {
-            player.isLandscapeFullscreen = false
-            lastLandscape = false
+            player.isLandscapeFullscreen = false; lastLandscape = false
             requestOrientations(.portrait)
         } else {
             player.isLandscapeFullscreen = true
@@ -749,63 +718,50 @@ struct ExpandedPlayerView: View {
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first else { return }
         if scene.interfaceOrientation.isLandscape {
-            player.isLandscapeFullscreen = false
-            lastLandscape = false
+            player.isLandscapeFullscreen = false; lastLandscape = false
             requestOrientations(.portrait)
-        } else {
-            requestOrientations(.landscape)
-        }
+        } else { requestOrientations(.landscape) }
         player.controlsVisible = true
     }
-
-    // MARK: - 幼身進度條（無大圓點）
 
     private var progressRow: some View {
         let duration = max(player.displayDuration, 1)
         let current = isSeeking ? seekValue : progress.currentTime
         return HStack(spacing: 10) {
-            Text(Formatters.duration(current))
-                .font(.caption.monospacedDigit())
+            Text(Formatters.duration(current)).font(.caption.monospacedDigit())
             GeometryReader { geo in
                 let width = geo.size.width
                 let played = min(max(current / duration, 0), 1)
                 let buffered = min(max(progress.playableTime / duration, 0), 1)
                 ZStack(alignment: .leading) {
-                    Capsule().fill(.white.opacity(0.28)).frame(height: 4)
-                    Capsule().fill(.white.opacity(0.55))
-                        .frame(width: width * buffered, height: 4)
-                    Capsule().fill(.white)
-                        .frame(width: width * played, height: 4)
+                    Capsule().fill(.white.opacity(0.28)).frame(height: 5)
+                    Capsule().fill(.white.opacity(0.55)).frame(width: width * buffered, height: 5)
+                    Capsule().fill(.white).frame(width: width * played, height: 5)
                     Circle().fill(.white)
-                        .frame(width: isSeeking ? 12 : 8, height: isSeeking ? 12 : 8)
-                        .offset(x: min(max(width * played - 4, 0), width - 8))
+                        .frame(width: isSeeking ? 14 : 10, height: isSeeking ? 14 : 10)
+                        .offset(x: min(max(width * played - 5, 0), width - 10))
                 }
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            if !isSeeking {
-                                isSeeking = true
-                                hideTask?.cancel()
-                            }
-                            seekValue = min(max(Double(value.location.x / max(width, 1)) * duration, 0), duration)
-                        }
-                        .onEnded { _ in
-                            player.seek(to: seekValue)
-                            isSeeking = false
-                            scheduleAutoHide()
-                        }
-                )
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if !isSeeking { isSeeking = true; hideTask?.cancel() }
+                        seekValue = min(max(Double(value.location.x / max(width, 1)) * duration, 0), duration)
+                    }
+                    .onEnded { _ in
+                        player.seek(to: seekValue); isSeeking = false; scheduleAutoHide()
+                    })
             }
-            .frame(height: 22)
+            .frame(height: 24)
             .accessibilityElement()
             .accessibilityLabel("播放進度")
             .accessibilityValue("\(Formatters.duration(current))，共 \(Formatters.duration(duration))")
             .accessibilityAdjustableAction { direction in
                 player.skip(seconds: direction == .increment ? 15 : -15)
             }
-            Text(player.displayDuration > 0 ? Formatters.duration(player.displayDuration) : "--:--")
+            Text(player.displayDuration > 0
+                 ? "-\(Formatters.duration(max(0, player.displayDuration - current)))"
+                 : "--:--")
                 .font(.caption.monospacedDigit())
         }
     }
@@ -941,4 +897,15 @@ struct RoutePickerView: UIViewRepresentable {
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
         uiView.prioritizesVideoDevices = prioritizesVideo
     }
+}
+
+/// 不顯示的系統音量滑桿載體，抑制系統音量 HUD。
+struct HiddenVolumeView: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
+        view.showsRouteButton = false
+        view.alpha = 0.01
+        return view
+    }
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
 }

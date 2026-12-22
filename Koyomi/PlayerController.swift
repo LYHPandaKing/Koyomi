@@ -77,6 +77,8 @@ final class PlayerController: ObservableObject {
     /// 控制介面顯示（自動隱藏由 ExpandedPlayerView 管理計時）。
     @Published var controlsVisible = true
     /// 手勢 HUD（亮度／音量／進退秒數／拖進度預覽），短暫顯示。
+    /// 預載目標秒數（速度低過碼率時用戶揀預載先播）；nil = 無預載。
+    @Published var prebufferTarget: TimeInterval?
     @Published var hudText: String?
     @Published var hudSymbol: String = "sun.max.fill"
     /// 進度／緩衝／速度（獨立 ObservableObject，見 PlayerProgress）。
@@ -199,6 +201,22 @@ final class PlayerController: ObservableObject {
         errorText = nil
         loadCurrent(autoPlay: true, resumeOverride: position)
         _ = track
+    }
+
+    /// 預載先播：暫停畫面但代理繼續平行下載，緩衝前方達標自動播放。
+    func startPrebuffer(seconds: TimeInterval) {
+        guard let track = currentTrack else { return }
+        prebufferTarget = seconds
+        intentPlaying = false
+        coordinator.playerLayer?.pause()
+        isPlaying = false
+        StreamProxy.shared.prioritize(track: track, position: currentTime)
+        updateNowPlaying()
+    }
+
+    func cancelPrebuffer() {
+        prebufferTarget = nil
+        playCurrent()
     }
 
     func pause() {
@@ -473,6 +491,7 @@ final class PlayerController: ObservableObject {
                              preserveRecovery: Bool = false) {
         guard let track = currentTrack else { return }
         if !preserveRecovery { stallStep = 0 }
+        prebufferTarget = nil
         stallReference = Date()
         stallBytes = StreamProxy.shared.totalDownloadedBytes
         stallPosition = resumeOverride ?? 0
@@ -515,6 +534,7 @@ final class PlayerController: ObservableObject {
         }
         options = KoyomiOptions(track: track, resumePosition: pendingResumePosition)
         subtitlesEnabled = library?.settings.subtitlesEnabledByDefault ?? true
+        if autoPlay { configureAudioSession() }
         updateNowPlaying()
         loadArtwork(for: track)
         schedulePrefetch()
@@ -600,12 +620,19 @@ final class PlayerController: ObservableObject {
         if newStateText != stateText { stateText = newStateText }
         saveProgress(force: false)
         // Now Playing 每 5 秒或狀態改變先更新，系統會按速率自行推算進度。
-        if stateChanged || Date().timeIntervalSince(lastNowPlayingUpdate) >= 5 {
+        if stateChanged || Date().timeIntervalSince(lastNowPlayingUpdate) >= 2 {
             lastNowPlayingUpdate = Date()
             updateNowPlaying()
         }
         updateOutputRoute()
-        checkStallWatchdog()
+        if let target = prebufferTarget {
+            if playableTime - currentTime >= target || (displayDuration > 0 && playableTime >= displayDuration - 1) {
+                prebufferTarget = nil
+                playCurrent()
+            }
+        } else {
+            checkStallWatchdog()
+        }
     }
 
     /// 緩衝停滯看門狗：播放意圖中、緩衝緊、前方無可用內容，而且下載量／

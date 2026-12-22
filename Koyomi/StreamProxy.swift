@@ -119,11 +119,23 @@ final class StreamProxy: @unchecked Sendable {
             // 只暖最後一段（4MiB）遠遠不夠，播放器要等齊成個索引先有畫面。
             // 尾 8 段（32MiB）同起播位置 3 段全部平行攞，經去重與播放器
             // 自己的請求共用，不重複下載。
+            // 第一批只攞起播段＋檔尾索引段（MKV cues／MP4 moov 在檔尾，
+            // 通常細過一段）：兩樣齊先有第一幀，唔好同其餘尾段搶頻寬。
+            var firstBatch = [firstSegment]
+            if lastSegment != firstSegment { firstBatch.append(lastSegment) }
+            if lastSegment - 1 > firstSegment { firstBatch.append(lastSegment - 1) }
+            await withTaskGroup(of: Void.self) { group in
+                for index in firstBatch {
+                    group.addTask { _ = await self.segmentData(route: route, index: index) }
+                }
+            }
+            // 第二批：起播後續段＋其餘尾段（大 moov 索引）。
             let tailStart = max(firstSegment, lastSegment - 7)
             var indices = Array(tailStart...lastSegment)
-            for index in firstSegment..<(firstSegment + 3) where index <= lastSegment {
+            for index in firstSegment..<(firstSegment + 4) where index <= lastSegment {
                 if !indices.contains(index) { indices.append(index) }
             }
+            indices.removeAll { firstBatch.contains($0) }
             await withTaskGroup(of: Void.self) { group in
                 for index in indices {
                     group.addTask { _ = await self.segmentData(route: route, index: index) }
