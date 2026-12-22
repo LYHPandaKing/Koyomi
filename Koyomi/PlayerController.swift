@@ -38,6 +38,8 @@ final class KoyomiOptions: KSOptions {
 /// （背景播放時前景捲動 lag／疊字殘影的根源）。
 @MainActor
 final class PlayerProgress: ObservableObject {
+    @Published var currentTime: TimeInterval = 0
+    @Published var playableTime: TimeInterval = 0
     @Published var downloadSpeed: Double = 0
 }
 
