@@ -468,12 +468,19 @@ struct MyUploadsView: View {
     @State private var errorText: String?
     @State private var generation = 0
 
-    private var baseQuery: String? {
+    @State private var activeBaseQuery: String?
+
+    private var accountName: String? {
         guard let session = upload.loginSession else { return nil }
         if !session.screenName.isEmpty && !session.screenName.contains("@") {
-            return "uploader:@\(session.screenName)"
+            return session.screenName
         }
-        return "uploader:\"\(session.email)\""
+        return nil
+    }
+
+    private var baseQuery: String? {
+        guard let accountName else { return nil }
+        return activeBaseQuery ?? ArchiveUploaderQuery.primary(account: accountName)
     }
 
     var body: some View {
@@ -573,9 +580,19 @@ struct MyUploadsView: View {
         let nextPage = reset ? 1 : page + 1
         isLoading = true
         do {
-            let result = try await ArchiveAPI.shared.search(baseQuery: baseQuery, kind: .all,
-                                                            sort: .newest, page: nextPage,
+            var result = try await ArchiveAPI.shared.search(baseQuery: baseQuery, kind: .all,
+                                                            sort: .newest, page: nextPage, rows: 100,
                                                             restrictToMedia: false)
+            if reset, result.total == 0, let accountName, activeBaseQuery == nil {
+                let fallback = ArchiveUploaderQuery.fallback(account: accountName)
+                let fallbackResult = try await ArchiveAPI.shared.search(baseQuery: fallback, kind: .all,
+                                                                        sort: .newest, page: 1, rows: 100,
+                                                                        restrictToMedia: false)
+                if fallbackResult.total > 0 {
+                    activeBaseQuery = fallback
+                    result = fallbackResult
+                }
+            }
             guard loadGeneration == generation, !Task.isCancelled else { return }
             var transaction = Transaction()
             transaction.animation = nil

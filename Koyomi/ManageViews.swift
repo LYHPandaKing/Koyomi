@@ -14,13 +14,36 @@ struct MyUploadsManageView: View {
     @State private var generation = 0
     @State private var searchText = ""
     @State private var sort: ArchiveSort = .newest
+    @State private var selectedCollection: String?
+    @State private var overallTotal = 0
+    @State private var collectionCounts: [String: Int] = [:]
+    @State private var activeBaseQuery: String?
 
-    private var baseQuery: String? {
+    private var accountName: String? {
         guard let session = upload.loginSession else { return nil }
         if !session.screenName.isEmpty && !session.screenName.contains("@") {
-            return "uploader:@\(session.screenName)"
+            return session.screenName
         }
-        return "uploader:\"\(session.email)\""
+        return nil
+    }
+
+    private var baseQuery: String? {
+        guard let accountName else { return nil }
+        let primary = activeBaseQuery ?? ArchiveUploaderQuery.primary(account: accountName)
+        if let selectedCollection {
+            let escaped = selectedCollection.replacingOccurrences(of: "\"", with: "\\\"")
+            return "\(primary) AND collection:\"\(escaped)\""
+        }
+        return primary
+    }
+
+    /// 已載入項目出現過的 collection，按數量多至少排列。
+    private var knownCollections: [String] {
+        collectionCounts.keys.sorted {
+            let lhs = collectionCounts[$0] ?? 0, rhs = collectionCounts[$1] ?? 0
+            if lhs != rhs { return lhs > rhs }
+            return $0 < $1
+        }
     }
 
     private var visibleItems: [ArchiveItemSummary] {
@@ -45,6 +68,16 @@ struct MyUploadsManageView: View {
                     Text("下載量").tag(ArchiveSort.downloads)
                 }
                 .onChange(of: sort) { _, _ in Task { await load(reset: true) } }
+                if !knownCollections.isEmpty {
+                    Picker("所屬集合", selection: $selectedCollection) {
+                        Text("全部集合（\(overallTotal)）").tag(String?.none)
+                        ForEach(knownCollections, id: \.self) { collection in
+                            Text("\(ArchiveUploaderQuery.collectionDisplayName(collection))（\(collectionCounts[collection] ?? 0)）")
+                                .tag(String?.some(collection))
+                        }
+                    }
+                    .onChange(of: selectedCollection) { _, _ in Task { await load(reset: true) } }
+                }
             }
             if let errorText {
                 Section {
@@ -68,10 +101,11 @@ struct MyUploadsManageView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(item.title).font(.headline).lineLimit(2)
                                 Text(item.identifier).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
-                                Text([item.addedDate.map { "上載 \(String($0.prefix(10)))" },
+                                Text([item.collections.isEmpty ? nil : item.collections.map(ArchiveUploaderQuery.collectionDisplayName).joined(separator: "、"),
+                                      item.addedDate.map { "上載 \(String($0.prefix(10)))" },
                                       item.downloads.map { "下載 \($0)" }]
                                     .compactMap { $0 }.joined(separator: " · "))
-                                    .font(.caption2).foregroundStyle(.secondary)
+                                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                             }
                         }
                         .padding(.vertical, 4)
@@ -111,9 +145,21 @@ struct MyUploadsManageView: View {
         let nextPage = reset ? 1 : page + 1
         isLoading = true
         do {
-            let result = try await ArchiveAPI.shared.search(baseQuery: baseQuery, kind: .all,
-                                                            sort: sort, page: nextPage,
+            var result = try await ArchiveAPI.shared.search(baseQuery: baseQuery, kind: .all,
+                                                            sort: sort, page: nextPage, rows: 100,
                                                             restrictToMedia: false)
+            // 主查詢回 0 時改用 screenname 後備查詢（帳戶名大小寫或舊帳戶格式差異）。
+            if reset, result.total == 0, selectedCollection == nil, let accountName,
+               activeBaseQuery == nil {
+                let fallback = ArchiveUploaderQuery.fallback(account: accountName)
+                let fallbackResult = try await ArchiveAPI.shared.search(baseQuery: fallback, kind: .all,
+                                                                        sort: sort, page: 1, rows: 100,
+                                                                        restrictToMedia: false)
+                if fallbackResult.total > 0 {
+                    activeBaseQuery = fallback
+                    result = fallbackResult
+                }
+            }
             guard loadGeneration == generation, !Task.isCancelled else { return }
             var transaction = Transaction()
             transaction.animation = nil
@@ -126,10 +172,12 @@ struct MyUploadsManageView: View {
                 }
                 page = result.page
                 total = result.total
+                if selectedCollection == nil { overallTotal = result.total }
                 hasMore = result.hasMore
                 errorText = nil
                 isLoading = false
             }
+            if reset { await refreshCollectionCounts() }
         } catch {
             guard loadGeneration == generation else { return }
             if ExploreView.isCancellation(error) { return }
@@ -138,6 +186,30 @@ struct MyUploadsManageView: View {
                 : "載入失敗，現顯示先前結果：\(error.localizedDescription)"
             isLoading = false
         }
+    }
+}
+
+extension MyUploadsManageView {
+    /// 以 count 查詢取得各 collection 的真實數量（不限已載入頁面）。
+    fileprivate func refreshCollectionCounts() async {
+        guard let accountName else { return }
+        let primary = activeBaseQuery ?? ArchiveUploaderQuery.primary(account: accountName)
+        var distinct: [String] = []
+        for item in items {
+            for collection in item.collections where !distinct.contains(collection) {
+                distinct.append(collection)
+            }
+        }
+        guard !distinct.isEmpty else { return }
+        var counts: [String: Int] = [:]
+        for collection in distinct {
+            let escaped = collection.replacingOccurrences(of: "\"", with: "\\\"")
+            if let count = try? await ArchiveAPI.shared.count(
+                baseQuery: "\(primary) AND collection:\"\(escaped)\"") {
+                counts[collection] = count
+            }
+        }
+        if !counts.isEmpty { collectionCounts.merge(counts) { _, new in new } }
     }
 }
 
@@ -174,12 +246,18 @@ struct ManageItemView: View {
 
     private var isMine: Bool {
         guard let session = upload.loginSession else { return false }
-        let candidates = [session.screenName, session.email, "@\(session.screenName)"]
-            .map { $0.lowercased() }
-        if let uploader = detail?.uploader?.lowercased() {
-            return candidates.contains(uploader)
+        // 與「我的上載」同一判斷：_uploader_useritem 為 @<帳戶名小寫>，
+        // detail 的 uploader 則是電郵；兩者任一吻合即本人項目。
+        let account = ArchiveUploaderQuery.normalizedAccount(session.screenName)
+        let candidates: Set<String> = [account, "@\(account)",
+                                       session.screenName.lowercased(),
+                                       session.email.lowercased()]
+        let owners = [summary.uploader, detail?.uploader]
+            .compactMap { $0?.lowercased() }
+        if !owners.isEmpty {
+            return owners.contains { candidates.contains($0) }
         }
-        // 清單本身以 uploader 查詢取得；detail 未回傳 uploader 時仍視為本人項目，
+        // 清單本身以 _uploader_useritem 查詢取得；沒有上載者資料時仍視為本人項目，
         // 真正權限由 IA 伺服器把關，失敗會顯示原因。
         return true
     }

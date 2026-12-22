@@ -102,8 +102,10 @@ enum ArchiveLinkParser {
         if let collection = fieldValue(in: trimmed, field: "collection") {
             return .collection(identifier: collection)
         }
-        if let uploader = fieldValue(in: trimmed, field: "uploader") {
-            return .uploader(uploader.hasPrefix("@") ? String(uploader.dropFirst()) : uploader)
+        for field in ["_uploader_useritem", "_uploader_screenname", "uploader"] {
+            if let uploader = fieldValue(in: trimmed, field: field), !uploader.contains("@") || uploader.hasPrefix("@") {
+                return .uploader(uploader.hasPrefix("@") ? String(uploader.dropFirst()) : uploader)
+            }
         }
         return .search(trimmed)
     }

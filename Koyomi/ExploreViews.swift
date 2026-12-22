@@ -277,7 +277,10 @@ struct ExploreView: View {
         case .collection(let identifier):
             ArchiveListView(title: "集合", baseQuery: "collection:\"\(identifier)\"")
         case .uploader(let user):
-            ArchiveListView(title: "@\(user) 的項目", baseQuery: "uploader:@\(user)")
+            ArchiveListView(title: "@\(ArchiveUploaderQuery.normalizedAccount(user)) 的項目",
+                            baseQuery: ArchiveUploaderQuery.primary(account: user),
+                            fallbackQuery: ArchiveUploaderQuery.fallback(account: user),
+                            restrictToMedia: false)
         case .rawSearch(let rawQuery):
             ArchiveListView(title: "搜尋結果", baseQuery: rawQuery)
         }
@@ -490,6 +493,9 @@ struct IdentifierResolverView: View {
 struct ArchiveListView: View {
     var title: String
     var baseQuery: String
+    var fallbackQuery: String? = nil
+    var restrictToMedia: Bool = true
+    @State private var activeBaseQuery: String?
     @EnvironmentObject private var library: LibraryStore
     @State private var kind: MediaKind = .all
     @State private var sort: ArchiveSort = .downloads
@@ -622,8 +628,20 @@ struct ArchiveListView: View {
         let nextPage = reset ? 1 : page + 1
         isLoading = true
         do {
-            let result = try await ArchiveAPI.shared.search(baseQuery: baseQuery, kind: kindSnapshot,
-                                                            sort: sortSnapshot, page: nextPage)
+            var result = try await ArchiveAPI.shared.search(baseQuery: activeBaseQuery ?? baseQuery,
+                                                            kind: kindSnapshot,
+                                                            sort: sortSnapshot, page: nextPage,
+                                                            restrictToMedia: restrictToMedia)
+            if reset, result.total == 0, let fallbackQuery, activeBaseQuery == nil {
+                let fallbackResult = try await ArchiveAPI.shared.search(baseQuery: fallbackQuery,
+                                                                        kind: kindSnapshot,
+                                                                        sort: sortSnapshot, page: 1,
+                                                                        restrictToMedia: restrictToMedia)
+                if fallbackResult.total > 0 {
+                    activeBaseQuery = fallbackQuery
+                    result = fallbackResult
+                }
+            }
             guard loadGeneration == generation, !Task.isCancelled else { return }
             var transaction = Transaction()
             transaction.animation = nil

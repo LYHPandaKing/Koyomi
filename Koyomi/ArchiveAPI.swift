@@ -13,6 +13,40 @@ enum ArchiveAPIError: LocalizedError {
     }
 }
 
+/// 上載者查詢：IA 的 uploader 欄位是電郵地址，以帳戶名查詢回 0 項。
+/// 正確欄位是 _uploader_useritem:@<帳戶名小寫>（實測 @he8072 回 18 項），
+/// 後備 _uploader_screenname:"<帳戶名>"。
+enum ArchiveUploaderQuery {
+    static func normalizedAccount(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("@") { value = String(value.dropFirst()) }
+        return value.lowercased()
+    }
+    static func primary(account: String) -> String {
+        "_uploader_useritem:@\(normalizedAccount(account))"
+    }
+    static func fallback(account: String) -> String {
+        var value = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("@") { value = String(value.dropFirst()) }
+        let escaped = value.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "_uploader_screenname:\"\(escaped)\""
+    }
+    static func collectionDisplayName(_ identifier: String) -> String {
+        switch identifier {
+        case "opensource_movies": return "Community Video"
+        case "opensource_audio": return "Community Audio"
+        case "opensource": return "Community Texts"
+        case "opensource_image": return "Community Images"
+        case "opensource_media": return "Community Data"
+        case "open_source_software": return "Community Software"
+        case "emptyfiles": return "Empty Uploads"
+        case "test_collection": return "Test Collection"
+        default: return identifier
+        }
+    }
+}
+
 struct SearchPage {
     var items: [ArchiveItemSummary]
     var total: Int
@@ -45,7 +79,7 @@ final class ArchiveAPI {
         case .video: mediaClause = "mediatype:movies"
         case .audio: mediaClause = "mediatype:audio"
         }
-        let queryString = restrictToMedia ? "\(mediaClause) AND (\(baseQuery))" : "(\(baseQuery)) AND NOT mediatype:collection"
+        let queryString = restrictToMedia ? "\(mediaClause) AND (\(baseQuery))" : "(\(baseQuery))"
         return try await fetchPage(queryString: queryString, sortValue: sort.queryValue, page: page, rows: rows)
     }
 
@@ -57,7 +91,7 @@ final class ArchiveAPI {
             URLQueryItem(name: "page", value: "\(page)"),
             URLQueryItem(name: "output", value: "json")
         ]
-        for field in ["identifier", "title", "creator", "date", "mediatype", "downloads", "description", "collection", "subject", "addeddate", "uploader"] {
+        for field in ["identifier", "title", "creator", "date", "mediatype", "downloads", "description", "collection", "subject", "addeddate", "uploader", "_uploader_useritem", "_uploader_screenname"] {
             items.append(URLQueryItem(name: "fl[]", value: field))
         }
         if let sortValue {
@@ -71,6 +105,11 @@ final class ArchiveAPI {
         let docs = response["docs"] as? [[String: Any]] ?? []
         let summaries = docs.compactMap(parseSummary)
         return SearchPage(items: summaries, total: total, page: page, hasMore: page * rows < total)
+    }
+
+    /// 自訂查詢的總數（例如某 collection 內的項目數）。
+    func count(baseQuery: String) async throws -> Int {
+        try await count(queryString: "(\(baseQuery))")
     }
 
     private func count(queryString: String) async throws -> Int {
@@ -237,7 +276,7 @@ final class ArchiveAPI {
             description: Formatters.cleanHTML(stringValue(doc["description"])).nilIfEmpty,
             collections: stringArray(doc["collection"]),
             addedDate: stringValue(doc["addeddate"]),
-            uploader: stringValue(doc["uploader"])
+            uploader: stringValue(doc["_uploader_useritem"]) ?? stringValue(doc["_uploader_screenname"]) ?? stringValue(doc["uploader"])
         )
     }
 
