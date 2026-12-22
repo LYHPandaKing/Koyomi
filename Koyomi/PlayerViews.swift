@@ -213,23 +213,24 @@ struct PlayerOSDView: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 5)) { _ in
-            ZStack {
+            HStack(spacing: 6) {
+                if showInfo {
+                    Text(clockText)
+                    Image(systemName: "wifi").font(.caption2)
+                    Text(speedText)
+                }
+                // 標題彈性截斷，唔可以用固定大 padding 撐爆直向闊度
+                // （build 7 直向爆出畫面根源）。
                 Text(title)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .padding(.horizontal, 150)
-                HStack(spacing: 6) {
-                    if showInfo {
-                        Text(clockText)
-                        Image(systemName: "wifi").font(.caption2)
-                        Text(speedText)
-                    }
-                    Spacer()
-                    if showInfo {
-                        Text("\(Formatters.duration(progress.currentTime)) / \(Formatters.duration(player.displayDuration))")
-                        batteryView
-                    }
+                    .frame(maxWidth: .infinity)
+                    .layoutPriority(-1)
+                if showInfo {
+                    Text("\(Formatters.duration(progress.currentTime)) / \(Formatters.duration(player.displayDuration))")
+                        .fixedSize()
+                    batteryView.fixedSize()
                 }
             }
             .font(.caption.weight(.medium).monospacedDigit())
@@ -357,6 +358,7 @@ struct ExpandedPlayerView: View {
                         blurredBackdrop(track)
                     }
                     controlsOverlay(track, isLandscape: isLandscape && track.isVideo)
+                        .frame(width: geometry.size.width, height: geometry.size.height)
                 }
                 .onChange(of: geometry.size) { _, newSize in
                     handleSizeChange(newSize, track: track)
@@ -384,6 +386,12 @@ struct ExpandedPlayerView: View {
     }
 
     private func handleSizeChange(_ size: CGSize, track: PlayableTrack) {
+        // 旋轉後即時重排並顯示控制（用戶主動鎖定除外），
+        // 確保橫向單擊／掣點按永遠有反應、關閉掣返到 app。
+        if !player.controlsLocked {
+            player.controlsVisible = true
+            scheduleAutoHide()
+        }
         guard track.isVideo else { return }
         if size.width > size.height {
             lastLandscape = true
@@ -461,7 +469,7 @@ struct ExpandedPlayerView: View {
             PlayerOSDView(title: track.title,
                           showInfo: library.settings.playerOSDEnabled)
             // 圖示列
-            HStack(spacing: 22) {
+            HStack(spacing: isLandscape ? 22 : 12) {
                 iconButton("xmark", label: "收起播放器") { closePlayer() }
                 iconButton("airplayvideo", label: "輸出裝置") {
                     pokeControls(); showOutput = true
@@ -512,6 +520,8 @@ struct ExpandedPlayerView: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.85))
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(-1)
                 if let error = player.errorText {
                     Text(error).font(.caption2).foregroundStyle(.red).lineLimit(1)
                     Button("重試") { player.retryPlayback() }.font(.caption2.bold())
@@ -598,7 +608,7 @@ struct ExpandedPlayerView: View {
 
             // 最底行：鎖定 / 上一集・播放・下一集 / 隊列
             ZStack {
-                HStack(spacing: 44) {
+                HStack(spacing: isLandscape ? 44 : 36) {
                     Button { pokeControls(); player.previous() } label: {
                         Image(systemName: "backward.end.fill").font(.title)
                     }
@@ -651,9 +661,6 @@ struct ExpandedPlayerView: View {
         .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
         .environment(\.colorScheme, .dark)
         .animation(.easeInOut(duration: 0.3), value: player.controlsVisible)
-        .simultaneousGesture(TapGesture().onEnded {
-            if !player.controlsVisible && !player.controlsLocked { pokeControls() }
-        })
     }
 
     private func iconButton(_ symbol: String, label: String,
@@ -696,6 +703,7 @@ struct ExpandedPlayerView: View {
     private func closePlayer() {
         player.isExpanded = false
         player.controlsLocked = false
+        player.controlsVisible = true
         if player.isLandscapeFullscreen {
             player.isLandscapeFullscreen = false
             requestOrientations(.all)
