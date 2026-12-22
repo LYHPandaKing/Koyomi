@@ -23,6 +23,23 @@ targets:
         product: KSPlayer
       - package: FFmpegKit
         product: FFmpegKit
+    postBuildScripts:
+      - name: Fix framework bundle identifiers
+        basedOnDependencyAnalysis: false
+        script: |
+          # Xcode 26 validates embedded framework bundle IDs during archive;
+          # libshaderc_combined ships an underscore ID. Normalise in place.
+          if [ -d "$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH" ]; then
+            find "$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH" -name Info.plist -print0 | while IFS= read -r -d '' plist; do
+              bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null || true)"
+              if [ -n "$bundle_id" ]; then
+                fixed_id="$(printf '%s' "$bundle_id" | tr '_' '-')"
+                if [ "$bundle_id" != "$fixed_id" ]; then
+                  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $fixed_id" "$plist"
+                fi
+              fi
+            done
+          fi
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.koyomi.app
