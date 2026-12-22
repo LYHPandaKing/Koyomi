@@ -477,7 +477,7 @@ struct IdentifierResolverView: View {
     }
 
     private func load() async {
-        CrashReporter.noteOpenedItem(summary.identifier)
+        CrashReporter.noteOpenedItem(identifier)
         isLoading = true
         errorText = nil
         do {
@@ -1156,6 +1156,7 @@ struct ItemDetailView: View {
     }
 
     private func load() async {
+        CrashReporter.noteOpenedItem(summary.identifier)
         isLoading = true
         errorText = nil
         do {
