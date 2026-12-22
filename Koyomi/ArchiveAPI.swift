@@ -182,7 +182,18 @@ final class ArchiveAPI {
     func itemDetail(identifier: String) async throws -> ArchiveItemDetail {
         let encoded = identifier.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? identifier
         guard let url = URL(string: "https://archive.org/metadata/\(encoded)") else { throw ArchiveAPIError.invalidURL }
-        let object = try await getJSON(url)
+        // 大項目 metadata 可達數 MB、檔案數千（musicbackup 實測 4.9MB／7770 檔）：
+        // JSON 解析、逐檔 parse 同排序全部喺背景做，唔好塞主線程令畫面凍結甚至被系統殺。
+        let data = try await getData(url)
+        return try await Task.detached(priority: .userInitiated) { [self] in
+            try parseDetail(data: data, identifier: identifier)
+        }.value
+    }
+
+    private func parseDetail(data: Data, identifier: String) throws -> ArchiveItemDetail {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ArchiveAPIError.emptyResponse
+        }
         guard let metadata = object["metadata"] as? [String: Any] else { throw ArchiveAPIError.emptyResponse }
         let files = (object["files"] as? [[String: Any]] ?? []).compactMap(parseFile)
             .sorted { lhs, rhs in
@@ -208,7 +219,7 @@ final class ArchiveAPI {
         )
     }
 
-    private func getJSON(_ url: URL) async throws -> [String: Any] {
+    private func getData(_ url: URL) async throws -> Data {
         var request = URLRequest(url: url)
         request.setValue("Koyomi/0.2 (iOS; Internet Archive client)", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -218,6 +229,11 @@ final class ArchiveAPI {
             let message = String(data: data.prefix(300), encoding: .utf8) ?? ""
             throw ArchiveAPIError.http(http.statusCode, message)
         }
+        return data
+    }
+
+    private func getJSON(_ url: URL) async throws -> [String: Any] {
+        let data = try await getData(url)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ArchiveAPIError.emptyResponse
         }
@@ -365,105 +381,153 @@ enum ChineseVariantExpander {
 }
 
 enum TrackFactory {
+    /// 一次過為成個項目建索引，之後每首 track／每行查詢都係 O(1) 查表。
+    /// 舊做法每行、每首 track 都全量 filter 檔案陣列再逐個計 stem／封面分數：
+    /// Anime Backup 1871 檔、834 可播放，單次 body 重繪即數百萬次運算，
+    /// 主線程凍結數秒後被系統殺（build 9 閃退根源方向）。
+    struct Context {
+        let detail: ArchiveItemDetail
+        let playable: [ArchiveFile]
+        let subtitleCount: Int
+        let coverURLString: String?
+        private let siblingsByKey: [String: [ArchiveFile]]
+        private let subtitleByStem: [String: ArchiveFile]
+        private let firstSubtitle: ArchiveFile?
+
+        init(detail: ArchiveItemDetail) {
+            self.detail = detail
+            var playable: [ArchiveFile] = []
+            var siblings: [String: [ArchiveFile]] = [:]
+            var subtitles: [String: ArchiveFile] = [:]
+            var firstSub: ArchiveFile?
+            var subCount = 0
+            for file in detail.files {
+                if file.isPlayable {
+                    playable.append(file)
+                    siblings["\(file.kind.rawValue)-\(file.stem)", default: []].append(file)
+                }
+                if file.isSubtitle && !file.isPrivate {
+                    subCount += 1
+                    if subtitles[file.stem] == nil { subtitles[file.stem] = file }
+                    if firstSub == nil { firstSub = file }
+                }
+            }
+            self.playable = playable
+            self.siblingsByKey = siblings
+            self.subtitleByStem = subtitles
+            self.firstSubtitle = firstSub
+            self.subtitleCount = subCount
+            self.coverURLString = detail.bestCoverURL?.absoluteString
+        }
+
+        func preferredFile(for file: ArchiveFile, quality: StreamingQuality) -> ArchiveFile? {
+            let siblings = siblingsByKey["\(file.kind.rawValue)-\(file.stem)"] ?? []
+            guard !siblings.isEmpty else { return file }
+            switch quality {
+            case .original:
+                return siblings.filter(\.isOriginal).max { ($0.size ?? 0) < ($1.size ?? 0) } ?? file
+            case .automatic, .derivative:
+                let derivatives = siblings.filter(\.isDerivative)
+                if file.kind == .video {
+                    if let ia = derivatives.first(where: { $0.name.lowercased().hasSuffix(".ia.mp4") }) { return ia }
+                    if let small = derivatives.first(where: { $0.name.lowercased().contains("512kb") && $0.fileExtension == "mp4" }) { return small }
+                    if let mp4 = derivatives.filter({ $0.fileExtension == "mp4" }).min(by: { ($0.size ?? .max) < ($1.size ?? .max) }) { return mp4 }
+                } else {
+                    if let vbr = derivatives.first(where: { ($0.format ?? "").localizedCaseInsensitiveContains("VBR MP3") }) { return vbr }
+                    if let mp3 = derivatives.filter({ $0.fileExtension == "mp3" }).min(by: { ($0.size ?? .max) < ($1.size ?? .max) }) { return mp3 }
+                    if let ogg = derivatives.filter({ ["ogg", "oga"].contains($0.fileExtension) }).min(by: { ($0.size ?? .max) < ($1.size ?? .max) }) { return ogg }
+                }
+                return siblings.min { ($0.size ?? .max) < ($1.size ?? .max) } ?? file
+            }
+        }
+
+        func track(file: ArchiveFile, quality: StreamingQuality) -> PlayableTrack? {
+            let chosen = preferredFile(for: file, quality: quality) ?? file
+            guard chosen.isPlayable, let url = detail.fileURL(chosen) else { return nil }
+            let subtitle = subtitleByStem[chosen.stem] ?? subtitleByStem[file.stem] ?? firstSubtitle
+            return PlayableTrack(
+                identifier: detail.identifier,
+                fileName: chosen.name,
+                title: trackTitle(file: chosen),
+                creator: detail.creator,
+                itemTitle: detail.title,
+                mediaKind: chosen.kind,
+                remoteURLString: url.absoluteString,
+                coverURLString: coverURLString,
+                subtitleURLString: subtitle.flatMap { detail.fileURL($0) }?.absoluteString,
+                duration: chosen.length ?? file.length,
+                size: chosen.size,
+                format: chosen.format ?? chosen.fileExtension.uppercased(),
+                isDerivative: chosen.isDerivative,
+                localFileName: nil
+            )
+        }
+
+        func preferredTracks(quality: StreamingQuality) -> [PlayableTrack] {
+            var seenStems = Set<String>()
+            var tracks: [PlayableTrack] = []
+            tracks.reserveCapacity(playable.count)
+            for file in playable {
+                let chosen = preferredFile(for: file, quality: quality) ?? file
+                let key = "\(chosen.kind.rawValue)-\(chosen.stem)"
+                guard seenStems.insert(key).inserted else { continue }
+                if let track = track(file: chosen, quality: .original) {
+                    tracks.append(track)
+                }
+            }
+            return tracks.sorted { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending }
+        }
+
+        func seriesTracks(file: ArchiveFile, quality: StreamingQuality) -> (tracks: [PlayableTrack], startIndex: Int) {
+            let all = preferredTracks(quality: quality)
+            let folder = file.folderPath
+            var series: [PlayableTrack]
+            if !folder.isEmpty {
+                series = all.filter { track in
+                    let parts = track.fileName.split(separator: "/").map(String.init)
+                    return parts.count > 1 && Array(parts.dropLast()) == folder
+                }
+            } else {
+                let prefix = TrackFactory.seriesPrefix(file.displayName)
+                series = all.filter { TrackFactory.seriesPrefix(($0.fileName as NSString).lastPathComponent) == prefix }
+            }
+            if series.isEmpty { series = all }
+            let chosen = preferredFile(for: file, quality: quality) ?? file
+            let index = series.firstIndex { $0.fileName == chosen.name }
+                ?? series.firstIndex { ($0.fileName as NSString).deletingPathExtension.lowercased() == chosen.stem }
+                ?? 0
+            return (series, index)
+        }
+
+        private func trackTitle(file: ArchiveFile) -> String {
+            let stem = (file.displayName as NSString).deletingPathExtension
+                .replacingOccurrences(of: "_", with: " ")
+                .replacingOccurrences(of: "-", with: " ")
+                .trimmingCharacters(in: .whitespaces)
+            if playable.count <= 1 || stem.count < 3 { return detail.title }
+            return stem
+        }
+    }
+
     static func track(detail: ArchiveItemDetail, file: ArchiveFile, quality: StreamingQuality) -> PlayableTrack? {
-        let chosen = preferredFile(in: detail, for: file, quality: quality) ?? file
-        guard chosen.isPlayable, let url = detail.fileURL(chosen) else { return nil }
-        let subtitle = detail.subtitleFiles.first { $0.stem == chosen.stem || $0.stem == file.stem }
-            ?? detail.subtitleFiles.first
-        return PlayableTrack(
-            identifier: detail.identifier,
-            fileName: chosen.name,
-            title: trackTitle(detail: detail, file: chosen),
-            creator: detail.creator,
-            itemTitle: detail.title,
-            mediaKind: chosen.kind,
-            remoteURLString: url.absoluteString,
-            coverURLString: detail.bestCoverURL?.absoluteString,
-            subtitleURLString: subtitle.flatMap { detail.fileURL($0) }?.absoluteString,
-            duration: chosen.length ?? file.length,
-            size: chosen.size,
-            format: chosen.format ?? chosen.fileExtension.uppercased(),
-            isDerivative: chosen.isDerivative,
-            localFileName: nil
-        )
+        Context(detail: detail).track(file: file, quality: quality)
     }
 
     static func preferredTracks(detail: ArchiveItemDetail, quality: StreamingQuality) -> [PlayableTrack] {
-        var seenStems = Set<String>()
-        var tracks: [PlayableTrack] = []
-        for file in detail.playableFiles {
-            let chosen = preferredFile(in: detail, for: file, quality: quality) ?? file
-            let key = "\(chosen.kind.rawValue)-\(chosen.stem)"
-            guard seenStems.insert(key).inserted else { continue }
-            if let track = track(detail: detail, file: chosen, quality: .original) {
-                tracks.append(track)
-            }
-        }
-        return tracks.sorted { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending }
+        Context(detail: detail).preferredTracks(quality: quality)
     }
 
-    /// 同 folder（或無 folder 時同系列前綴）的全部集數，按檔名次序，供撳單集連播。
     static func seriesTracks(detail: ArchiveItemDetail, file: ArchiveFile, quality: StreamingQuality) -> (tracks: [PlayableTrack], startIndex: Int) {
-        let all = preferredTracks(detail: detail, quality: quality)
-        let folder = file.folderPath
-        var series: [PlayableTrack]
-        if !folder.isEmpty {
-            series = all.filter { track in
-                let parts = track.fileName.split(separator: "/").map(String.init)
-                return parts.count > 1 && Array(parts.dropLast()) == folder
-            }
-        } else {
-            let prefix = seriesPrefix(file.displayName)
-            series = all.filter { seriesPrefix(($0.fileName as NSString).lastPathComponent) == prefix }
-        }
-        if series.isEmpty { series = all }
-        let chosen = preferredFile(in: detail, for: file, quality: quality) ?? file
-        let index = series.firstIndex { $0.fileName == chosen.name }
-            ?? series.firstIndex { ($0.fileName as NSString).deletingPathExtension.lowercased() == chosen.stem }
-            ?? 0
-        return (series, index)
+        Context(detail: detail).seriesTracks(file: file, quality: quality)
     }
 
     static func seriesPrefix(_ displayName: String) -> String {
         var stem = (displayName as NSString).deletingPathExtension
-        // 去掉尾部集數編號，餘下作系列名，例如「Ep01 - 標題」與「Show 12」。
         if let range = stem.range(of: "^(?i)(ep|episode|第)?\\s*\\d+", options: .regularExpression) {
             stem = String(stem[range.lowerBound..<stem.endIndex])
-            // 以開頭編號為主的命名無法分系列，退回全名（即不分組）。
             return displayName
         }
         stem = stem.replacingOccurrences(of: "[\\s._-]*(?i)(ep|episode|part|第)?\\s*\\d+\\s*$", with: "", options: .regularExpression)
         return stem.trimmingCharacters(in: .whitespaces).lowercased()
-    }
-
-    static func preferredFile(in detail: ArchiveItemDetail, for file: ArchiveFile, quality: StreamingQuality) -> ArchiveFile? {
-        let siblings = detail.playableFiles.filter { $0.stem == file.stem && $0.kind == file.kind }
-        guard !siblings.isEmpty else { return file }
-        switch quality {
-        case .original:
-            return siblings.filter(\.isOriginal).max { ($0.size ?? 0) < ($1.size ?? 0) } ?? file
-        case .automatic, .derivative:
-            let derivatives = siblings.filter(\.isDerivative)
-            if file.kind == .video {
-                if let ia = derivatives.first(where: { $0.name.lowercased().hasSuffix(".ia.mp4") }) { return ia }
-                if let small = derivatives.first(where: { $0.name.lowercased().contains("512kb") && $0.fileExtension == "mp4" }) { return small }
-                if let mp4 = derivatives.filter({ $0.fileExtension == "mp4" }).min(by: { ($0.size ?? .max) < ($1.size ?? .max) }) { return mp4 }
-            } else {
-                if let vbr = derivatives.first(where: { ($0.format ?? "").localizedCaseInsensitiveContains("VBR MP3") }) { return vbr }
-                if let mp3 = derivatives.filter({ $0.fileExtension == "mp3" }).min(by: { ($0.size ?? .max) < ($1.size ?? .max) }) { return mp3 }
-                if let ogg = derivatives.filter({ ["ogg", "oga"].contains($0.fileExtension) }).min(by: { ($0.size ?? .max) < ($1.size ?? .max) }) { return ogg }
-            }
-            // 沒有衍生版時，自動模式選同組較小但仍可串流的檔案，避免預設載入巨大原檔。
-            return siblings.min { ($0.size ?? .max) < ($1.size ?? .max) } ?? file
-        }
-    }
-
-    private static func trackTitle(detail: ArchiveItemDetail, file: ArchiveFile) -> String {
-        let stem = (file.displayName as NSString).deletingPathExtension
-            .replacingOccurrences(of: "_", with: " ")
-            .replacingOccurrences(of: "-", with: " ")
-            .trimmingCharacters(in: .whitespaces)
-        if detail.playableFiles.count <= 1 || stem.count < 3 { return detail.title }
-        return stem
     }
 }

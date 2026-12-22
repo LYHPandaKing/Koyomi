@@ -7,6 +7,7 @@ struct SettingsView: View {
     @EnvironmentObject private var cache: StreamCacheManager
     @EnvironmentObject private var downloads: DownloadManager
     @State private var showClearCache = false
+    @State private var crashReportCleared = false
 
     var body: some View {
         NavigationStack {
@@ -74,6 +75,21 @@ struct SettingsView: View {
                         DeveloperTestView()
                     } label: {
                         Label("播放核心測試樣本", systemImage: "wrench.and.screwdriver")
+                    }
+                    if let report = CrashReporter.lastReport {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("上次異常退出紀錄", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.orange)
+                            Text(report)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                            Button("清除紀錄", role: .destructive) {
+                                CrashReporter.clear()
+                                crashReportCleared.toggle()
+                            }
+                        }
+                    } else {
+                        LabeledContent("上次異常退出紀錄", value: "無")
                     }
                 }
                 Section("關於") {

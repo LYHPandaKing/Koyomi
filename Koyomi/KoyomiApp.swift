@@ -8,6 +8,10 @@ struct KoyomiApp: App {
     @StateObject private var player = PlayerController()
     @StateObject private var upload = UploadManager()
 
+    init() {
+        CrashReporter.install()
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()

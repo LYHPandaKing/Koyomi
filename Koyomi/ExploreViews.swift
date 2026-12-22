@@ -99,6 +99,7 @@ actor CoverImageLoader {
         request.timeoutInterval = 20
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
+              data.count <= 10_000_000,
               let image = Self.downsample(data: data, targetPixels: targetPixels) else { return nil }
         try? data.write(to: fileURL, options: [.atomic])
         store(image, key: key)
@@ -108,7 +109,7 @@ actor CoverImageLoader {
     private func store(_ image: UIImage, key: String) {
         if cache[key] == nil { order.append(key) }
         cache[key] = image
-        while order.count > 160 {
+        while order.count > 80 {
             let old = order.removeFirst()
             cache[old] = nil
         }
@@ -476,6 +477,7 @@ struct IdentifierResolverView: View {
     }
 
     private func load() async {
+        CrashReporter.noteOpenedItem(summary.identifier)
         isLoading = true
         errorText = nil
         do {
@@ -684,6 +686,12 @@ struct ItemDetailView: View {
     @State private var folderPath: [String] = []
     @State private var didInitFolder = false
     @State private var expandedGroups: Set<String> = []
+    // 大項目（數千檔）預先喺背景建索引同分組，body 只讀現成結果，
+    // 絕不喺每次重繪全量 filter／排序／計封面（build 9 閃退根源方向）。
+    @State private var context: TrackFactory.Context?
+    @State private var allTracks: [PlayableTrack] = []
+    @State private var level: LevelContents?
+    @State private var visibleCount = 50
 
     init(summary: ArchiveItemSummary, highlightFileName: String? = nil, preloadedDetail: ArchiveItemDetail? = nil) {
         self.summary = summary
@@ -707,7 +715,7 @@ struct ItemDetailView: View {
                    let highlighted = detail.files.first(where: { isHighlighted($0) }) {
                     Section("連結指定檔案") {
                         Text(highlighted.displayName).font(.subheadline)
-                        if TrackFactory.track(detail: detail, file: highlighted, quality: library.settings.streamingQuality) != nil {
+                        if context?.track(file: highlighted, quality: library.settings.streamingQuality) != nil {
                             Button {
                                 playSeries(detail: detail, file: highlighted)
                             } label: {
@@ -719,6 +727,14 @@ struct ItemDetailView: View {
                         }
                     }
                 }
+                if context == nil {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text("正在整理 \(detail.files.count) 個檔案").foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
                 actions(detail)
                 if let description = detail.description {
                     Section("簡介") {
@@ -727,6 +743,7 @@ struct ItemDetailView: View {
                 }
                 metadata(detail)
                 files(detail)
+                }
             } else if isLoading {
                 Section {
                     HStack(spacing: 10) {
@@ -744,7 +761,7 @@ struct ItemDetailView: View {
         .transaction { transaction in transaction.animation = nil }
         .navigationTitle(summary.title)
         .navigationBarTitleDisplayMode(.inline)
-        .task { if detail == nil { await load() } else { initFolderIfNeeded() } }
+        .task { if detail == nil { await load() } else { initFolderIfNeeded(); prepare() } }
         .refreshable { await load() }
         .sheet(item: $playlistTrack) { track in
             PlaylistPickerView(track: track)
@@ -752,7 +769,42 @@ struct ItemDetailView: View {
         .onChange(of: detail?.identifier) { _, _ in
             initFolderIfNeeded()
             scrollToHighlighted(proxy)
+            prepare()
         }
+        .onChange(of: folderPath) { _, _ in
+            visibleCount = 50
+            prepareLevel()
+        }
+        .onChange(of: library.settings.streamingQuality) { _, _ in prepare() }
+        }
+    }
+
+    private func prepare() {
+        guard let detail else { return }
+        let quality = library.settings.streamingQuality
+        let path = folderPath
+        Task.detached(priority: .userInitiated) {
+            let ctx = TrackFactory.Context(detail: detail)
+            let tracks = ctx.preferredTracks(quality: quality)
+            let lvl = Self.computeLevel(detail: detail, folderPath: path)
+            await MainActor.run {
+                guard self.detail?.identifier == detail.identifier else { return }
+                context = ctx
+                allTracks = tracks
+                level = lvl
+            }
+        }
+    }
+
+    private func prepareLevel() {
+        guard let detail else { return }
+        let path = folderPath
+        Task.detached(priority: .userInitiated) {
+            let lvl = Self.computeLevel(detail: detail, folderPath: path)
+            await MainActor.run {
+                guard self.folderPath == path else { return }
+                level = lvl
+            }
         }
     }
 
@@ -776,7 +828,7 @@ struct ItemDetailView: View {
     private var header: some View {
         Section {
             HStack(alignment: .top, spacing: 16) {
-                CoverImage(url: detail?.bestCoverURL ?? summary.coverURL,
+                CoverImage(url: context?.coverURLString.flatMap(URL.init(string:)) ?? summary.coverURL,
                            fallbackURL: summary.coverURL, size: 112)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(detail?.title ?? summary.title).font(.title3.bold())
@@ -801,7 +853,7 @@ struct ItemDetailView: View {
 
     private func actions(_ detail: ArchiveItemDetail) -> some View {
         Section {
-            let tracks = TrackFactory.preferredTracks(detail: detail, quality: library.settings.streamingQuality)
+            let tracks = allTracks
             HStack {
                 Button {
                     player.play(tracks: tracks)
@@ -845,8 +897,8 @@ struct ItemDetailView: View {
             if let language = detail.language { LabeledContent("語言", value: language) }
             if !detail.collections.isEmpty { LabeledContent("所屬集合", value: detail.collections.joined(separator: "、")) }
             LabeledContent("檔案總數", value: "\(detail.files.count)")
-            LabeledContent("可播放檔案", value: "\(detail.playableFiles.count)")
-            LabeledContent("字幕檔案", value: "\(detail.subtitleFiles.count)")
+            LabeledContent("可播放檔案", value: "\(context?.playable.count ?? 0)")
+            LabeledContent("字幕檔案", value: "\(context?.subtitleCount ?? 0)")
         }
     }
 
@@ -854,15 +906,19 @@ struct ItemDetailView: View {
 
     private struct FolderEntry: Identifiable {
         var name: String
-        var files: [ArchiveFile]
+        var playableCount: Int
+        var totalSize: Int64
         var id: String { name }
-        var playableCount: Int { files.filter(\.isPlayable).count }
-        var totalSize: Int64 { files.reduce(0) { $0 + ($1.size ?? 0) } }
     }
 
-    /// 目前層的 folder 與直接檔案。檔案結構以檔名路徑為準，逐層入，不一次列晒。
-    private func levelContents(_ detail: ArchiveItemDetail) -> (folders: [FolderEntry], files: [ArchiveFile]) {
-        var folderMap: [String: [ArchiveFile]] = [:]
+    private struct LevelContents {
+        var folders: [FolderEntry] = []
+        var files: [ArchiveFile] = []
+    }
+
+    /// 目前層 folder 統計同直接檔案，背景計算；只計數唔複製成個子樹陣列。
+    private static func computeLevel(detail: ArchiveItemDetail, folderPath: [String]) -> LevelContents {
+        var counts: [String: (playable: Int, size: Int64)] = [:]
         var direct: [ArchiveFile] = []
         for file in detail.files {
             let path = file.folderPath
@@ -871,18 +927,21 @@ struct ItemDetailView: View {
             if path.count == folderPath.count {
                 direct.append(file)
             } else {
-                folderMap[path[folderPath.count], default: []].append(file)
+                var entry = counts[path[folderPath.count]] ?? (0, 0)
+                if file.isPlayable { entry.playable += 1 }
+                entry.size += file.size ?? 0
+                counts[path[folderPath.count]] = entry
             }
         }
-        let folders = folderMap.keys
+        let folders = counts.keys
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            .map { FolderEntry(name: $0, files: folderMap[$0] ?? []) }
-        return (folders, direct)
+            .map { FolderEntry(name: $0, playableCount: counts[$0]?.playable ?? 0, totalSize: counts[$0]?.size ?? 0) }
+        return LevelContents(folders: folders, files: direct)
     }
 
     @ViewBuilder
     private func files(_ detail: ArchiveItemDetail) -> some View {
-        let level = levelContents(detail)
+        let level = level ?? LevelContents()
         if !folderPath.isEmpty {
             Section {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -907,7 +966,7 @@ struct ItemDetailView: View {
         }
         if !level.folders.isEmpty {
             Section(folderPath.isEmpty ? "資料夾" : "子資料夾") {
-                ForEach(level.folders) { folder in
+                ForEach(Array(level.folders.prefix(visibleCount))) { folder in
                     Button {
                         folderPath.append(folder.name)
                     } label: {
@@ -928,6 +987,9 @@ struct ItemDetailView: View {
                         .padding(.vertical, 2)
                     }
                 }
+                if level.folders.count > visibleCount {
+                    Button("載入更多資料夾（尚餘 \(level.folders.count - visibleCount) 個）") { visibleCount += 50 }
+                }
             }
         }
         let playable = level.files.filter(\.isPlayable)
@@ -937,27 +999,36 @@ struct ItemDetailView: View {
             groupedFiles(detail: detail, playable: playable)
         } else if !playable.isEmpty {
             Section("可播放檔案") {
-                ForEach(playable) { file in
+                ForEach(Array(playable.prefix(visibleCount))) { file in
                     fileRow(detail: detail, file: file)
                 }
+                if playable.count > visibleCount {
+                    Button("載入更多檔案（尚餘 \(playable.count - visibleCount) 個）") { visibleCount += 50 }
+                }
             }
-        } else if level.folders.isEmpty && detail.playableFiles.isEmpty {
+        } else if level.folders.isEmpty && (context?.playable.isEmpty ?? true) {
             Section("可播放檔案") {
                 Text("沒有可公開播放的檔案。").foregroundStyle(.secondary)
             }
         }
         if !subtitles.isEmpty {
             Section("字幕檔案") {
-                ForEach(subtitles) { file in
+                ForEach(Array(subtitles.prefix(visibleCount))) { file in
                     fileRow(detail: detail, file: file)
+                }
+                if subtitles.count > visibleCount {
+                    Button("載入更多字幕（尚餘 \(subtitles.count - visibleCount) 個）") { visibleCount += 50 }
                 }
             }
         }
         if !others.isEmpty {
             Section {
                 DisclosureGroup("其他檔案（\(others.count)）", isExpanded: $showAllFiles) {
-                    ForEach(others) { file in
+                    ForEach(Array(others.prefix(visibleCount))) { file in
                         fileRow(detail: detail, file: file)
+                    }
+                    if others.count > visibleCount {
+                        Button("載入更多檔案（尚餘 \(others.count - visibleCount) 個）") { visibleCount += 50 }
                     }
                 }
             }
@@ -1018,12 +1089,28 @@ struct ItemDetailView: View {
     }
 
     private func playSeries(detail: ArchiveItemDetail, file: ArchiveFile) {
-        let series = TrackFactory.seriesTracks(detail: detail, file: file, quality: library.settings.streamingQuality)
-        player.play(tracks: series.tracks, startIndex: series.startIndex)
+        guard let context else { return }
+        let folder = file.folderPath
+        var series: [PlayableTrack]
+        if !folder.isEmpty {
+            series = allTracks.filter { track in
+                let parts = track.fileName.split(separator: "/").map(String.init)
+                return parts.count > 1 && Array(parts.dropLast()) == folder
+            }
+        } else {
+            let prefix = TrackFactory.seriesPrefix(file.displayName)
+            series = allTracks.filter { TrackFactory.seriesPrefix(($0.fileName as NSString).lastPathComponent) == prefix }
+        }
+        if series.isEmpty { series = allTracks }
+        let chosen = context.preferredFile(for: file, quality: library.settings.streamingQuality) ?? file
+        let index = series.firstIndex { $0.fileName == chosen.name }
+            ?? series.firstIndex { ($0.fileName as NSString).deletingPathExtension.lowercased() == chosen.stem }
+            ?? 0
+        player.play(tracks: series, startIndex: index)
     }
 
     private func fileRow(detail: ArchiveItemDetail, file: ArchiveFile) -> some View {
-        let track = TrackFactory.track(detail: detail, file: file, quality: library.settings.streamingQuality)
+        let track = context?.track(file: file, quality: library.settings.streamingQuality)
         return HStack(spacing: 12) {
             Image(systemName: file.isSubtitle ? "captions.bubble" : file.isAudio ? "music.note" : file.isVideo ? "film" : "doc")
                 .frame(width: 28)
@@ -1074,6 +1161,7 @@ struct ItemDetailView: View {
         do {
             detail = try await ArchiveAPI.shared.itemDetail(identifier: summary.identifier)
             initFolderIfNeeded()
+            prepare()
         } catch {
             if !ExploreView.isCancellation(error) {
                 errorText = "檔案清單載入失敗，請檢查網絡後重試。"

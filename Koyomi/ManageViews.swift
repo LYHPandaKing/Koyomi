@@ -241,6 +241,9 @@ struct ManageItemView: View {
     @State private var showOverwriteConfirm = false
 
     // 危險區
+    @State private var visibleFileCount = 50
+    @State private var totalSize: Int64 = 0
+    @State private var coverURL: URL?
     @State private var typedIdentifier = ""
     @State private var showDeleteAllConfirm = false
 
@@ -267,11 +270,11 @@ struct ManageItemView: View {
             if let detail {
                 Section {
                     HStack(spacing: 12) {
-                        CoverImage(url: detail.bestCoverURL, size: 64)
+                        CoverImage(url: coverURL, size: 64)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(detail.title).font(.headline).lineLimit(2)
                             Text(detail.identifier).font(.caption.monospaced()).foregroundStyle(.secondary)
-                            Text("\(detail.files.count) 個檔案 · \(Formatters.bytes(detail.files.reduce(Int64(0)) { $0 + ($1.size ?? 0) }))")
+                            Text("\(detail.files.count) 個檔案 · \(Formatters.bytes(totalSize))")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -387,7 +390,9 @@ struct ManageItemView: View {
                 Label("上載新檔案入此項目", systemImage: "arrow.up.circle")
             }
             .disabled(isBusy)
-            ForEach(detail.files) { file in
+            // 大項目數千檔（Anime Backup 1871、Music Backup 7770）：
+            // 分頁顯示，唔一次建全部 row（每行仲有 ShareLink），避免閃退。
+            ForEach(Array(detail.files.prefix(visibleFileCount))) { file in
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(file.name).font(.subheadline).lineLimit(2)
@@ -411,6 +416,11 @@ struct ManageItemView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("刪除 \(file.name)")
                     }
+                }
+            }
+            if detail.files.count > visibleFileCount {
+                Button("載入更多檔案（尚餘 \(detail.files.count - visibleFileCount) 個）") {
+                    visibleFileCount += 50
                 }
             }
         }
@@ -478,8 +488,16 @@ struct ManageItemView: View {
     }
 
     private func load() async {
+        CrashReporter.noteOpenedItem(summary.identifier)
         do {
             let loaded = try await ArchiveAPI.shared.itemDetail(identifier: summary.identifier)
+            // 總大小同封面一次計好，唔喺 body 每次重繪全量 reduce／揀封面。
+            let prepared = await Task.detached(priority: .userInitiated) {
+                (loaded.files.reduce(Int64(0)) { $0 + ($1.size ?? 0) }, loaded.bestCoverURL)
+            }.value
+            totalSize = prepared.0
+            coverURL = prepared.1
+            visibleFileCount = 50
             detail = loaded
             title = loaded.title
             creator = loaded.creator ?? ""
