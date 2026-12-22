@@ -295,7 +295,9 @@ enum Formatters {
         return ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
     }
     static func duration(_ seconds: TimeInterval?) -> String {
-        guard let seconds, seconds.isFinite, seconds > 0 else { return "長度未知" }
+        // 0 秒係有效位置（起播 00:00），唔係未知；只有 nil／負數／NaN 先未知。
+        // build 11 OSD 同進度左邊喺 0 秒顯示「長度未知」就係呢度。
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return "長度未知" }
         let total = Int(seconds.rounded())
         let h = total / 3600
         let m = (total % 3600) / 60

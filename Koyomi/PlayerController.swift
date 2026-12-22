@@ -145,8 +145,11 @@ final class PlayerController: ObservableObject {
         return isBuffering ? "正在緩衝" : stateText
     }
     var displayDuration: TimeInterval {
-        if duration > 0 { return duration }
-        return currentTrack?.duration ?? 0
+        // metadata 真值優先且永不被播放器 NaN／0 覆蓋：起播前已顯示
+        // 00:00 / 24:01。播放器報出更長真值先採用。
+        let known = currentTrack?.duration ?? 0
+        let reported = duration.isFinite ? duration : 0
+        return max(known, reported)
     }
 
     func configure(library: LibraryStore, downloads: DownloadManager, cache: StreamCacheManager) {
@@ -210,7 +213,7 @@ final class PlayerController: ObservableObject {
         intentPlaying = false
         coordinator.playerLayer?.pause()
         isPlaying = false
-        StreamProxy.shared.prioritize(track: track, position: currentTime)
+        StreamProxy.shared.prioritize(track: track, position: currentTime, secondsAhead: seconds)
         updateNowPlaying()
     }
 
@@ -455,7 +458,9 @@ final class PlayerController: ObservableObject {
         isPlaying = state.isPlaying
         if state == .readyToPlay {
             errorText = nil
-            duration = max(duration, layer.player.duration)
+            if layer.player.duration.isFinite, layer.player.duration > duration {
+                duration = layer.player.duration
+            }
             coordinator.playbackRate = playbackRate
             applyResumeIfNeeded()
             installExternalSubtitleIfNeeded()
@@ -608,7 +613,8 @@ final class PlayerController: ObservableObject {
         // 連隊列清單同選單都跟住重繪，捲動疊字、播放窒機。
         let newTime = max(0, player.currentPlaybackTime)
         if abs(newTime - currentTime) >= 0.45 { currentTime = newTime }
-        if player.duration > 0, abs(player.duration - duration) >= 0.5 { duration = player.duration }
+        if player.duration.isFinite, player.duration > 0,
+           abs(player.duration - duration) >= 0.5 { duration = player.duration }
         let newPlayable = max(0, player.playableTime)
         if abs(newPlayable - playableTime) >= 1 { playableTime = newPlayable }
         let playing = layer.state.isPlaying
@@ -626,7 +632,11 @@ final class PlayerController: ObservableObject {
         }
         updateOutputRoute()
         if let target = prebufferTarget {
-            if playableTime - currentTime >= target || (displayDuration > 0 && playableTime >= displayDuration - 1) {
+            let cachedAhead = currentTrack.map {
+                StreamProxy.shared.cachedAheadSeconds(track: $0, position: currentTime)
+            } ?? 0
+            if max(playableTime - currentTime, cachedAhead) >= target
+                || (displayDuration > 0 && playableTime >= displayDuration - 1) {
                 prebufferTarget = nil
                 playCurrent()
             }

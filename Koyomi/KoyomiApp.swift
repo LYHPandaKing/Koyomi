@@ -74,23 +74,24 @@ struct RootView: View {
                         }
                     }
 
-                if player.isExpanded {
-                    // 全黑底填滿包括安全區，橫向全屏絕不露出白邊／白塊。
-                    if player.currentTrack?.isVideo == true {
-                        Color.black
-                            .frame(width: fullWidth, height: fullHeight)
-                            .offset(x: -insets.leading, y: -insets.top)
-                            .zIndex(1)
-                    }
+                if player.isExpanded, let track = player.currentTrack {
+                    // 層次（build 11 黑畫面根源）：模糊背景必須喺影片面之下，
+                    // 控制喺影片面之上。舊版背景同控制同屬 ExpandedPlayerView
+                    // 並整體 zIndex 4 壓住 zIndex 3 影片面，直向模糊封面＋
+                    // 黑漸變完全遮住影片幀，進度照行但全程黑畫面。
+                    PlayerBackdropView(track: track, isLandscape: landscapeSurface)
+                        .frame(width: fullWidth, height: fullHeight)
+                        .offset(x: -insets.leading, y: -insets.top)
+                        .zIndex(1)
+                        .allowsHitTesting(false)
                     ExpandedPlayerView(safeInsets: insets)
                         .frame(width: landscapeSurface ? fullWidth : geometry.size.width,
                                height: landscapeSurface ? fullHeight : geometry.size.height)
                         .offset(x: landscapeSurface ? -insets.leading : 0,
                                 y: landscapeSurface ? -insets.top : 0)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
-                        // 控制層必須喺播放畫面之上，否則畫面手勢層食晒點按，
-                        // 掣全部撳唔到（build 7 橫向無法返回根源）。
-                        // 控制層空白處無形狀／手勢，點按會穿透去畫面手勢。
+                        // 控制層必須喺播放畫面之上，否則畫面手勢層食晒點按；
+                        // 控制層空白處無形狀／手勢，點按穿透去畫面手勢。
                         .zIndex(4)
                 }
 
@@ -171,22 +172,16 @@ struct RootView: View {
     /// 橫向全屏（包括截圖等 overlay 暫時壓回直向、但鎖定仍在時）：
     /// 畫面以全螢幕尺寸貼邊，連安全區一併填滿。
     private func isLandscapeSurface(_ geometry: GeometryProxy) -> Bool {
-        // 鎖定橫向但介面被 overlay 暫壓直向時（裝置仍橫置）先用橫向尺寸；
-        // 裝置已直向就嚴格用直向尺寸，唔好用橫向闊度排直向爆出畫面。
-        isLandscapeVideo && (geometry.size.width > geometry.size.height
-                             || (player.isLandscapeFullscreen
-                                 && UIDevice.current.orientation.isLandscape))
+        // 只跟實際介面 geometry：介面未轉橫向就用直向佈局。
+        // 舊版裝置橫置但介面仍直向時交換闊高造假橫向尺寸，內容冇旋轉，
+        // 控制變直欄、標題同進度打直（build 11 橫向版面錯根源）。
+        isLandscapeVideo && geometry.size.width > geometry.size.height
     }
 
     private func fullSize(_ geometry: GeometryProxy) -> CGSize {
         let insets = geometry.safeAreaInsets
-        let width = geometry.size.width + insets.leading + insets.trailing
-        let height = geometry.size.height + insets.top + insets.bottom
-        // 鎖定橫向但介面暫時直向時，仍以橫向全螢幕尺寸置中顯示。
-        if isLandscapeSurface(geometry) {
-            return CGSize(width: max(width, height), height: min(width, height))
-        }
-        return CGSize(width: width, height: height)
+        return CGSize(width: geometry.size.width + insets.leading + insets.trailing,
+                      height: geometry.size.height + insets.top + insets.bottom)
     }
 
     private func surfaceWidth(_ geometry: GeometryProxy) -> CGFloat {

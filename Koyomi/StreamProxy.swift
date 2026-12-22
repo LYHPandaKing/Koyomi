@@ -17,7 +17,7 @@ final class StreamProxy: @unchecked Sendable {
     private let fileManager = FileManager.default
     /// 分段大小：4 MiB 一段，每段再拆 4 條平行連接。
     static let segmentBytes: Int64 = 4 * 1024 * 1024
-    private static let parallelParts = 4
+    private static let parallelParts = 8 // 每份 512KiB，慢連接拖累範圍細
 
     struct Route {
         var upstream: URL
@@ -60,7 +60,7 @@ final class StreamProxy: @unchecked Sendable {
 
     private init() {
         let configuration = URLSessionConfiguration.default
-        configuration.httpMaximumConnectionsPerHost = 12
+        configuration.httpMaximumConnectionsPerHost = 8
         configuration.timeoutIntervalForRequest = 25
         configuration.timeoutIntervalForResource = 120
         configuration.waitsForConnectivity = false
@@ -100,7 +100,7 @@ final class StreamProxy: @unchecked Sendable {
     }
 
     /// seek／起播時預先暖目標位置起數段，取消先前暖段，優先供應新位置。
-    func prioritize(track: PlayableTrack, position: TimeInterval) {
+    func prioritize(track: PlayableTrack, position: TimeInterval, secondsAhead: TimeInterval = 0) {
         guard let upstream = track.remoteURL, let size = track.size, size > 0,
               let duration = track.duration, duration > 0 else { return }
         let key = Self.cacheKey(for: track)
@@ -114,34 +114,54 @@ final class StreamProxy: @unchecked Sendable {
         let lastSegment = (size - 1) / Self.segmentBytes
         warmTasks[key] = Task { [weak self] in
             guard let self else { return }
-            // 尾段平行預熱：moov 索引在檔尾而且可以好大（實測 Aniplex
-            // Online Fest 2023 原檔 5.65GB，moov 26.2MiB 在檔尾），
-            // 只暖最後一段（4MiB）遠遠不夠，播放器要等齊成個索引先有畫面。
-            // 尾 8 段（32MiB）同起播位置 3 段全部平行攞，經去重與播放器
-            // 自己的請求共用，不重複下載。
-            // 第一批只攞起播段＋檔尾索引段（MKV cues／MP4 moov 在檔尾，
-            // 通常細過一段）：兩樣齊先有第一幀，唔好同其餘尾段搶頻寬。
+            // 第一批：起播段＋檔尾索引段（MKV cues／MP4 moov）平行。
             var firstBatch = [firstSegment]
             if lastSegment != firstSegment { firstBatch.append(lastSegment) }
-            if lastSegment - 1 > firstSegment { firstBatch.append(lastSegment - 1) }
             await withTaskGroup(of: Void.self) { group in
                 for index in firstBatch {
                     group.addTask { _ = await self.segmentData(route: route, index: index) }
                 }
             }
-            // 第二批：起播後續段＋其餘尾段（大 moov 索引）。
-            let tailStart = max(firstSegment, lastSegment - 7)
-            var indices = Array(tailStart...lastSegment)
-            for index in firstSegment..<(firstSegment + 4) where index <= lastSegment {
-                if !indices.contains(index) { indices.append(index) }
+            guard !Task.isCancelled else { return }
+            // 其後逐段順序暖連續段（每段內 8 份平行），唔再一次過開
+            // 十幾段幾十條連接互相搶頻寬同排隊。預載 60 秒就暖足
+            // 覆蓋 60 秒碼率嘅連續段，達標先播。
+            let bytesPerSecond = Double(size) / duration
+            let aheadBytes = secondsAhead > 0
+                ? Int64(bytesPerSecond * secondsAhead)
+                : 3 * Self.segmentBytes
+            let endOffset = min(size, offset + aheadBytes)
+            var index = firstSegment + 1
+            while index * Self.segmentBytes < endOffset, index <= lastSegment {
+                if Task.isCancelled { return }
+                _ = await self.segmentData(route: route, index: index)
+                index += 1
             }
-            indices.removeAll { firstBatch.contains($0) }
-            await withTaskGroup(of: Void.self) { group in
-                for index in indices {
-                    group.addTask { _ = await self.segmentData(route: route, index: index) }
-                }
+            // 大索引尾段最後補（Aniplex moov 26MiB 類），唔搶起播頻寬。
+            if lastSegment - 1 > firstSegment {
+                _ = await self.segmentData(route: route, index: lastSegment - 1)
             }
         }
+    }
+
+    /// 由指定位置起連續已快取段可覆蓋幾多秒（預載達標判斷用，
+    /// 唔依賴暫停時未必推進嘅 playableTime）。
+    func cachedAheadSeconds(track: PlayableTrack, position: TimeInterval) -> TimeInterval {
+        guard let size = track.size, size > 0, let duration = track.duration, duration > 0 else { return 0 }
+        let key = Self.cacheKey(for: track)
+        let offset = Int64(min(max(0, position / duration), 1) * Double(size))
+        var index = offset / Self.segmentBytes
+        var cachedBytes: Int64 = 0
+        while index * Self.segmentBytes < size {
+            let route = Route(upstream: track.remoteURL ?? URL(fileURLWithPath: "/"), size: size, cacheKey: key)
+            let url = segmentURL(route: route, index: index)
+            let expected = min(Self.segmentBytes, size - index * Self.segmentBytes)
+            let attrs = try? fileManager.attributesOfItem(atPath: url.path)
+            guard (attrs?[.size] as? NSNumber)?.int64Value == expected else { break }
+            cachedBytes += expected
+            index += 1
+        }
+        return Double(cachedBytes) / (Double(size) / duration)
     }
 
     /// 目標位置分段是否已在快取：已快取 seek 不應再顯示緩衝等待。
@@ -432,14 +452,24 @@ final class StreamProxy: @unchecked Sendable {
                     try? await Task.sleep(nanoseconds: UInt64(attempt) * 700_000_000)
                 }
                 var request = URLRequest(url: route.upstream)
-                request.timeoutInterval = 25
+                request.timeoutInterval = 30
                 request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
                 request.setValue("Koyomi/0.2 (iOS; Internet Archive client)", forHTTPHeaderField: "User-Agent")
-                if let (data, response) = try? await session.data(for: request),
-                   let http = response as? HTTPURLResponse,
-                   http.statusCode == 206,
-                   data.count == Int(end - start + 1) {
-                    self.addDownloaded(data.count)
+                // 串流接收＋停滯取消：IA 個別連接實測可慢至約 24KB/s，
+                // session.data 等齊成份先回，慢連接拖住成段幾十秒。
+                // 5 秒無新數據、或 6 秒平均低過 48KB/s 就取消換連接重試；
+                // 位元組即到即計入 OSD 速度（重試只計新增部份）。
+                let expected = Int(end - start + 1)
+                var counted = 0
+                let fetcher = RangeFetcher(session: session)
+                if let data = await fetcher.fetch(request: request, expected: expected,
+                                                  onBytes: { received in
+                                                      if received > counted {
+                                                          self.addDownloaded(received - counted)
+                                                          counted = received
+                                                      }
+                                                  }),
+                   data.count == expected {
                     return data
                 }
             }
@@ -480,5 +510,94 @@ final class StreamProxy: @unchecked Sendable {
                 continuation.resume(returning: error == nil)
             })
         }
+    }
+}
+
+/// 單份 Range 串流下載：逐塊接收、停滯／過慢自動取消俾呼叫方換連接重試。
+private final class RangeFetcher: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let session: URLSession
+    private var task: URLSessionDataTask?
+    private var continuation: CheckedContinuation<Data?, Never>?
+    private var buffer = Data()
+    private var expected = 0
+    private var onBytes: ((Int) -> Void)?
+    private var startedAt = Date()
+    private var lastDataAt = Date()
+    private var watchdog: Task<Void, Never>?
+    private var finished = false
+    private let lock = NSLock()
+
+    init(session: URLSession) { self.session = session }
+
+    func fetch(request: URLRequest, expected: Int,
+               onBytes: @escaping (Int) -> Void) async -> Data? {
+        self.expected = expected
+        self.onBytes = onBytes
+        buffer.reserveCapacity(expected)
+        return await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            let task = session.dataTask(with: request)
+            task.delegate = self
+            self.task = task
+            startedAt = Date()
+            lastDataAt = Date()
+            task.resume()
+            watchdog = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard let self else { return }
+                    self.lock.lock()
+                    let done = self.finished
+                    let idle = Date().timeIntervalSince(self.lastDataAt)
+                    let elapsed = Date().timeIntervalSince(self.startedAt)
+                    let received = self.buffer.count
+                    self.lock.unlock()
+                    if done { return }
+                    let tooSlow = elapsed > 6 && Double(received) / elapsed < 48 * 1024
+                    if idle > 5 || tooSlow {
+                        self.task?.cancel()
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func finish(_ data: Data?) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        watchdog?.cancel()
+        continuation?.resume(returning: data)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse, http.statusCode != 206 {
+            completionHandler(.cancel)
+            finish(nil)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        buffer.append(data)
+        lastDataAt = Date()
+        let received = buffer.count
+        lock.unlock()
+        onBytes?(received)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let data = buffer
+        lock.unlock()
+        finish(error == nil && data.count == expected ? data : nil)
     }
 }

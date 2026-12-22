@@ -328,6 +328,28 @@ struct MiniPlayerView: View {
     }
 }
 
+/// 播放器背景層：必須排喺影片面之下（Root zIndex 1），
+/// 唔可以同控制層一齊壓住影片面，否則直向全程黑畫面。
+struct PlayerBackdropView: View {
+    var track: PlayableTrack
+    var isLandscape: Bool
+    var body: some View {
+        ZStack {
+            Color.black
+            if !isLandscape || !track.isVideo {
+                CoverImage(url: track.coverURL,
+                           fallbackURL: URL(string: "https://archive.org/services/img/\(track.identifier)"),
+                           size: 700)
+                    .blur(radius: 70).opacity(0.5)
+                LinearGradient(colors: [.black.opacity(0.4), .black.opacity(0.8)],
+                               startPoint: .top, endPoint: .bottom)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+    }
+}
+
 // MARK: - 全屏播放器（Apple 原生風格、圖標為主、玻璃膠囊）
 
 struct ExpandedPlayerView: View {
@@ -342,26 +364,36 @@ struct ExpandedPlayerView: View {
     @State private var showQueue = false
     @State private var hideTask: Task<Void, Never>?
     @State private var lastLandscape = false
+    @State private var showMore = false
+    @State private var showSpeed = false
+    @State private var showSubtitles = false
+    @State private var showAudio = false
+    /// 緩衝卡去抖：連續緩衝超過 1.2 秒先出現，出現後最少停留至
+    /// 可播前方夠 5 秒或恢復播放 2 秒；慢速掣一出現就鎖定唔跳動。
+    @State private var bufferCardVisible = false
+    @State private var slowButtonsLatched = false
+    @State private var bufferCardTask: Task<Void, Never>?
 
     var body: some View {
         GeometryReader { geometry in
             if let track = player.currentTrack, player.isExpanded {
                 let isLandscape = geometry.size.width > geometry.size.height
                 ZStack {
+                    // 背景層已移去 Root 影片面之下；呢度只留橫向暗角漸變
+                    // （中央透明）同控制，唔再遮影片幀。
                     if isLandscape && track.isVideo {
-                        Color.black.ignoresSafeArea()
                         LinearGradient(colors: [.black.opacity(0.45), .clear, .clear, .black.opacity(0.5)],
                                        startPoint: .top, endPoint: .bottom)
                             .ignoresSafeArea().allowsHitTesting(false)
-                    } else {
-                        blurredBackdrop(track)
                     }
                     controlsOverlay(track, isLandscape: isLandscape && track.isVideo)
                         .frame(width: geometry.size.width, height: geometry.size.height)
-                    if player.isBuffering || player.prebufferTarget != nil {
+                    if bufferCardVisible {
                         bufferingCard(track)
+                            .transition(.opacity)
                     }
                 }
+                .animation(.easeInOut(duration: 0.25), value: bufferCardVisible)
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .clipped()
                 .onChange(of: geometry.size) { _, newSize in handleSizeChange(newSize, track: track) }
@@ -369,6 +401,60 @@ struct ExpandedPlayerView: View {
         }
         .sheet(isPresented: $showOutput) { OutputDeviceView() }
         .sheet(isPresented: $showQueue) { QueueView() }
+        .confirmationDialog("更多", isPresented: $showMore, titleVisibility: .hidden) {
+            Button("播放速度") { showSpeed = true }
+            Button(player.shuffleEnabled ? "隨機播放：開" : "隨機播放：關") { player.toggleShuffle() }
+            Button("重複：\(player.repeatMode.rawValue)") { player.cycleRepeat() }
+            if player.currentTrack?.isVideo == true {
+                Button("旋轉畫面") { rotateOrientation() }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("播放速度", isPresented: $showSpeed, titleVisibility: .hidden) {
+            ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { rate in
+                Button(player.playbackRate == rate ? "\(rate.formatted()) 倍（目前）" : "\(rate.formatted()) 倍") {
+                    player.setRate(rate)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("字幕", isPresented: $showSubtitles, titleVisibility: .hidden) {
+            Button(!player.subtitlesEnabled ? "關閉字幕（目前）" : "關閉字幕") {
+                player.selectSubtitleTrack(id: nil)
+            }
+            ForEach(player.subtitleTracks) { t in
+                Button(t.isEnabled && player.subtitlesEnabled ? "\(t.name)（目前）" : t.name) {
+                    player.selectSubtitleTrack(id: t.id)
+                }
+            }
+            if player.subtitleTracks.isEmpty {
+                Button(player.currentTrack?.subtitleURL == nil ? "沒有內嵌或外掛字幕" : "使用外掛字幕檔") {}
+                    .disabled(true)
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("音軌", isPresented: $showAudio, titleVisibility: .hidden) {
+            if player.audioTracks.isEmpty {
+                Button("沒有可選音軌") {}.disabled(true)
+            }
+            ForEach(player.audioTracks) { t in
+                Button(t.isEnabled ? "\(t.name)（目前）" : t.name) {
+                    player.selectAudioTrack(id: t.id)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .onChange(of: menuOpen) { _, open in
+            if open {
+                hideTask?.cancel()
+                player.controlsVisible = true
+            } else {
+                scheduleAutoHide()
+            }
+        }
+        .onChange(of: player.isBuffering) { _, _ in updateBufferCard() }
+        .onChange(of: player.prebufferTarget) { _, _ in updateBufferCard() }
+        .onAppear { updateBufferCard() }
         .onAppear { scheduleAutoHide() }
         .onChange(of: player.controlsVisible) { _, _ in scheduleAutoHide() }
         .onChange(of: player.isPlaying) { _, _ in scheduleAutoHide() }
@@ -393,13 +479,8 @@ struct ExpandedPlayerView: View {
         guard track.isVideo else { return }
         if size.width > size.height {
             lastLandscape = true
-            if player.isLandscapeFullscreen {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                    if player.isLandscapeFullscreen, UIDevice.current.orientation.isLandscape {
-                        requestOrientations(.all)
-                    }
-                }
-            }
+            // 保持橫向 mask 直至用戶主動退出；舊版 0.6 秒後改 .all，
+            // 手機直揸撳全屏會即刻彈返直向，控制變直欄。
         } else if player.isLandscapeFullscreen {
             if UIDevice.current.orientation.isLandscape { requestOrientations(.landscape) }
             else { player.isLandscapeFullscreen = false; lastLandscape = false }
@@ -412,16 +493,48 @@ struct ExpandedPlayerView: View {
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
     }
 
+    private var menuOpen: Bool {
+        showMore || showSpeed || showSubtitles || showAudio || showQueue || showOutput
+    }
+
+    private func updateBufferCard() {
+        bufferCardTask?.cancel()
+        let shouldShow = player.isBuffering || player.prebufferTarget != nil
+        if shouldShow {
+            guard !bufferCardVisible else { return }
+            bufferCardTask = Task {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    if player.isBuffering || player.prebufferTarget != nil {
+                        bufferCardVisible = true
+                    }
+                }
+            }
+        } else if bufferCardVisible {
+            bufferCardTask = Task {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    if !player.isBuffering && player.prebufferTarget == nil {
+                        bufferCardVisible = false
+                        slowButtonsLatched = false
+                    }
+                }
+            }
+        }
+    }
+
     private func scheduleAutoHide() {
         hideTask?.cancel()
         guard player.controlsVisible, player.isPlaying, !player.isBuffering,
-              player.prebufferTarget == nil,
-              !showQueue, !showOutput, !isSeeking, !player.controlsLocked else { return }
+              player.prebufferTarget == nil, !menuOpen,
+              !isSeeking, !player.controlsLocked else { return }
         hideTask = Task {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if player.isPlaying && !player.isBuffering && !showQueue && !showOutput && !isSeeking {
+                if player.isPlaying && !player.isBuffering && !menuOpen && !isSeeking {
                     withAnimation(.easeInOut(duration: 0.3)) { player.controlsVisible = false }
                 }
             }
@@ -433,20 +546,6 @@ struct ExpandedPlayerView: View {
             withAnimation(.easeInOut(duration: 0.25)) { player.controlsVisible = true }
         }
         scheduleAutoHide()
-    }
-
-    private func blurredBackdrop(_ track: PlayableTrack) -> some View {
-        ZStack {
-            Color.black
-            CoverImage(url: track.coverURL,
-                       fallbackURL: URL(string: "https://archive.org/services/img/\(track.identifier)"),
-                       size: 700)
-                .blur(radius: 70).opacity(0.5)
-            LinearGradient(colors: [.black.opacity(0.4), .black.opacity(0.8)],
-                           startPoint: .top, endPoint: .bottom)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped().ignoresSafeArea().allowsHitTesting(false)
     }
 
     // MARK: 圖標玻璃掣
@@ -493,7 +592,7 @@ struct ExpandedPlayerView: View {
                                   : "arrow.up.left.and.arrow.down.right",
                                   label: "全螢幕") { toggleOrientation() }
                     }
-                    moreMenu(track)
+                    glassIcon("ellipsis", label: "更多") { showMore = true }
                 }
             }
             .opacity(showControls ? 1 : 0).allowsHitTesting(showControls)
@@ -554,8 +653,9 @@ struct ExpandedPlayerView: View {
             // 工具列：輸出、字幕、音軌、收藏（圖標）
             HStack(spacing: 18) {
                 glassIcon(player.outputSymbol, label: "輸出裝置：\(player.outputDescription)") { showOutput = true }
-                subtitleMenu
-                audioMenu
+                glassIcon(player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble",
+                          label: "字幕") { showSubtitles = true }
+                glassIcon("waveform", label: "音軌") { showAudio = true }
                 glassIcon(library.isFavorite(trackID: track.id) ? "heart.fill" : "heart",
                           label: "收藏") { library.toggleFavorite(track: track) }
             }
@@ -571,69 +671,6 @@ struct ExpandedPlayerView: View {
         .animation(.easeInOut(duration: 0.3), value: player.controlsVisible)
     }
 
-    private func moreMenu(_ track: PlayableTrack) -> some View {
-        Menu {
-            Menu("播放速度") {
-                ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { rate in
-                    Button { player.setRate(rate) } label: {
-                        if player.playbackRate == rate {
-                            Label("\(rate.formatted()) 倍", systemImage: "checkmark")
-                        } else { Text("\(rate.formatted()) 倍") }
-                    }
-                }
-            }
-            Button { player.toggleShuffle() } label: {
-                Label("隨機播放", systemImage: player.shuffleEnabled ? "checkmark" : "shuffle")
-            }
-            Button { player.cycleRepeat() } label: {
-                Label("重複：\(player.repeatMode.rawValue)",
-                      systemImage: player.repeatMode == .one ? "repeat.1" : "repeat")
-            }
-            if track.isVideo {
-                Button { rotateOrientation() } label: { Label("旋轉畫面", systemImage: "rotate.right") }
-            }
-            Section(infoLine(track)) {}
-        } label: {
-            Image(systemName: "ellipsis").font(.body.weight(.medium)).frame(width: 40, height: 40)
-        }
-        .accessibilityLabel("更多")
-    }
-
-    private var subtitleMenu: some View {
-        Menu {
-            Button { player.selectSubtitleTrack(id: nil) } label: {
-                if !player.subtitlesEnabled { Label("關閉字幕", systemImage: "checkmark") }
-                else { Text("關閉字幕") }
-            }
-            ForEach(player.subtitleTracks) { t in
-                Button { player.selectSubtitleTrack(id: t.id) } label: {
-                    if t.isEnabled && player.subtitlesEnabled { Label(t.name, systemImage: "checkmark") }
-                    else { Text(t.name) }
-                }
-            }
-            if player.subtitleTracks.isEmpty {
-                Text(player.currentTrack?.subtitleURL == nil ? "沒有內嵌或外掛字幕" : "使用外掛字幕檔")
-            }
-        } label: {
-            Image(systemName: player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
-                .font(.body.weight(.medium)).frame(width: 40, height: 40)
-        }
-        .accessibilityLabel("字幕")
-    }
-
-    private var audioMenu: some View {
-        Menu {
-            if player.audioTracks.isEmpty { Text("沒有可選音軌") }
-            ForEach(player.audioTracks) { t in
-                Button { player.selectAudioTrack(id: t.id) } label: {
-                    if t.isEnabled { Label(t.name, systemImage: "checkmark") } else { Text(t.name) }
-                }
-            }
-        } label: {
-            Image(systemName: "waveform").font(.body.weight(.medium)).frame(width: 40, height: 40)
-        }
-        .accessibilityLabel("音軌")
-    }
 
     /// 緩衝／預載卡：明示速度、已緩衝、估計；速度低過碼率俾揀預載或下載，
     /// 唔好黑畫面無限「正在緩衝」。
@@ -644,7 +681,8 @@ struct ExpandedPlayerView: View {
         }()
         let speed = progress.downloadSpeed
         let ahead = max(0, progress.playableTime - progress.currentTime)
-        let slow = bitrate > 0 && speed > 0 && speed < bitrate
+        let slowNow = bitrate > 0 && speed > 0 && speed < bitrate
+        let slow = slowNow || slowButtonsLatched
         return VStack(spacing: 10) {
             ProgressView().tint(.white)
             Text(player.prebufferTarget != nil ? "正在預載" : "正在緩衝")
@@ -668,6 +706,8 @@ struct ExpandedPlayerView: View {
                     .font(.caption.bold()).tint(.white)
             }
         }
+        .onAppear { if slowNow { slowButtonsLatched = true } }
+        .onChange(of: slowNow) { _, now in if now { slowButtonsLatched = true } }
         .padding(18)
         .frame(maxWidth: 330)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
@@ -720,7 +760,10 @@ struct ExpandedPlayerView: View {
         if scene.interfaceOrientation.isLandscape {
             player.isLandscapeFullscreen = false; lastLandscape = false
             requestOrientations(.portrait)
-        } else { requestOrientations(.landscape) }
+        } else {
+            player.isLandscapeFullscreen = true
+            requestOrientations(.landscape)
+        }
         player.controlsVisible = true
     }
 
